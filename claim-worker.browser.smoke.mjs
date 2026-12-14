@@ -193,7 +193,7 @@ const scenarios = {
       return "handled"
     },
     rejected({ error, claims }) {
-      assert.match(error.message, /每日积分领取请求失败/)
+      assert.match(error.message, /^(?:每日积分领取请求失败|阿里云验证码领取请求失败)/)
       assert.ok(claims.length <= 2)
     },
   },
