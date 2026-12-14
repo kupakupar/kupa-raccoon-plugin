@@ -11,6 +11,26 @@
   const time = (at) => new Date(Number(at)).toLocaleString(undefined, { month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit" });
   const until = (at) => { const days = Math.max(0, (timestamp(at) - Date.now()) / 864e5); return days < 1 ? `按此速度，预计 ${Math.max(1, Math.ceil(days * 24))} 小时后用完` : `按此速度，预计 ${Math.ceil(days)} 天后用完`; };
   const svgNode = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [k,v] of Object.entries(attrs)) e.setAttribute(k,v); return e; };
+  function appendRecent(recent) {
+    const section = text("div", "recent");
+    for (const [key, label] of [["day", "近 24 小时"], ["week", "近 7 天"]]) {
+      const usage = recent?.[key];
+      const row = text("div", "recent-row");
+      row.dataset.chartWindow = key;
+      row.append(text("span", "", label));
+      if (!usage?.measured) row.append(text("span", "muted", "等待窗口内余额变化"));
+      else {
+        row.append(text("strong", "", `消耗 ${number(usage.spent)} 积分 · 占期初 ${usage.percent === null ? "—" : `${number(usage.percent)}%`}`));
+        const detail = `${number(usage.startBalance)} → ${number(usage.endBalance)} 积分`;
+        const coverage = !usage.full ? " · 窗口覆盖不完整" : "";
+        const accounts = usage.accounts !== usage.totalAccounts ? ` · ${number(usage.accounts)}/${number(usage.totalAccounts)} 个账号有足够读数` : "";
+        row.append(text("span", "recent-detail", detail + coverage + accounts));
+      }
+      section.append(row);
+    }
+    section.append(text("div", "recent-note", "消耗按各账号余额下降累计；充值、签到及余额修正上涨不计入。"));
+    app.append(section);
+  }
   function draw(trend) {
     app.replaceChildren();
     const points = trend.points || [];
@@ -31,6 +51,7 @@
     subhead.append(text("span", "", `${trend.accounts || 0} 个账号 · 近 14 天`));
     subhead.append(text("span", "forecast", trend.runsOut ? until(trend.runsOut) : points.length > 1 ? "余额变化趋势" : "等待更多余额读数"));
     app.append(head, subhead);
+    appendRecent(trend.recent);
     if (points.length < 2) { app.append(text("div", "empty", "至少两次余额读取后显示趋势图")); return; }
     const W = 600, H = 96, now = Date.now();
     const x0 = Math.max(now - 14 * 864e5, Number(points[0].at));

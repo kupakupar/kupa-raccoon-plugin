@@ -41,7 +41,6 @@ afterEach(() => {
   delete process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS
   if (topDir) rmSync(topDir, { recursive: true, force: true })
   topDir = null
-  _internal.topBalance.clear()
   _internal.claimWaiting.clear()
   _internal.renewed.clear()
   _internal.renewing.clear()
@@ -550,7 +549,7 @@ test("usage does not invent 300/9000 floors when bills do not cover balance", as
     expires: Date.now() + 3600_000,
   }))
   expect(u.balance).toBe("500 credits")
-  expect(u.windows).toEqual([])
+  expect(u.windows).toEqual([{ name: "Credits", balance: 500, unit: "credits" }])
 })
 
 test("the name usage puts on the card is the phone, not the JWT's name (review #486)", async () => {
@@ -884,13 +883,15 @@ test("expired grants that cannot make up the balance leave it balance-only (plug
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
   expect(u.balance).toBe("5270 credits")
-  expect(u.windows).toEqual([])
+  expect(u.windows).toHaveLength(1)
+  expect(u.windows[0]).toMatchObject({ name: "Credits", balance: 5270, unit: "credits" })
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
 // plugins #936's second reply: the reporter's income bills, as pasted
 // (three grants with no expire_at, none expired), sum to 9,600 while the
 // balance is 9,623.
-test("a balance a little over every listed grant keeps the Credits window (plugins #936)", async () => {
+test("a balance over every listed grant never turns its high-water mark into a limit (plugins #936)", async () => {
   const validTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   startServer({
     "GET /api/web/points/v1/balance": forbidden,
@@ -916,13 +917,14 @@ test("a balance a little over every listed grant keeps the Credits window (plugi
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
   expect(u.balance).toBe("9623 credits")
-  expect(u.windows[0]).toMatchObject({ name: "Credits", amount: 0, limit: 9623, display: "0 / 9623", runsOut: 300 })
+  expect(u.windows[0]).toMatchObject({ name: "Credits", balance: 9623, runsOut: 300 })
+  expect(u.windows[0].amount).toBeUndefined()
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
-// plugins #1030: the same reporter's income bills, as pasted (six grants,
-// 9,900), under a balance of 9,965 and then 9,964 after one call. What was
-// spent is counted from the highest balance seen; a new grant starts over.
-test("spending under a balance over every grant counts as used (plugins #1030)", async () => {
+// plugins #1030: a balance over every listed grant has no confirmed total.
+// Its changes remain visible as balances, not as an invented allowance.
+test("balance changes under an unexplained balance stay balance-only (plugins #1030)", async () => {
   const validTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   let avail = 9965
   const grants = [
@@ -941,23 +943,23 @@ test("spending under a balance over every grant counts as used (plugins #1030)",
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const read = () =>
     hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000, accountId: "Raccoon-1030" }))
-  expect((await read()).windows[0]).toMatchObject({ amount: 0, limit: 9965, display: "0 / 9965" })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9965 })
   avail = 9964
-  expect((await read()).windows[0]).toMatchObject({ amount: 1, limit: 9965, display: "1 / 9965" })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9964 })
   avail = 9940
-  expect((await read()).windows[0]).toMatchObject({ amount: 25, limit: 9965, display: "25 / 9965" })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9940 })
   // another account with the same grants is counted on its own
   const other = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000, accountId: "Raccoon-other" }))
-  expect(other.windows[0]).toMatchObject({ amount: 0, limit: 9940 })
+  expect(other.windows[0]).toMatchObject({ name: "Credits", balance: 9940 })
   // the next day's grant starts the count again
   grants.unshift({ bill_id: "g7", biz_type: "daily_grant", points: 300, expire_at: "2099-11-18T23:59:59+08:00" })
   avail = 10240
-  expect((await read()).windows[0]).toMatchObject({ amount: 0, limit: 10240 })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 10240 })
 })
 
-// plugins #1182: what was spent read 0 again after every restart, since the
-// highest balance seen was kept in memory only.
-test("what was spent survives a restart (plugins #1182)", async () => {
+// plugins #1182: a persisted high-water mark must not become a limit after
+// a restart either.
+test("a restart never resurrects an observed high-water allowance (plugins #1182)", async () => {
   const validTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   let avail = 9965
   const grants = [
@@ -973,23 +975,21 @@ test("what was spent survives a restart (plugins #1182)", async () => {
     const hooks = await RaccoonAuthPlugin({ client: {} })
     return hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000, accountId }))
   }
-  expect((await read()).windows[0]).toMatchObject({ amount: 0, limit: 9965 })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9965 })
   avail = 9940
-  expect((await read()).windows[0]).toMatchObject({ amount: 25, limit: 9965 })
-  _internal.topBalance.clear() // the host restarts
-  expect((await read()).windows[0]).toMatchObject({ amount: 25, limit: 9965, display: "25 / 9965" })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9940 })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 9940 })
   // another account is still counted on its own
-  expect((await read("Raccoon-other")).windows[0]).toMatchObject({ amount: 0, limit: 9940 })
+  expect((await read("Raccoon-other")).windows[0]).toMatchObject({ name: "Credits", balance: 9940 })
   // a new grant starts the count again, on disk too
   grants.unshift({ bill_id: "g3", biz_type: "daily_grant", points: 300, expire_at: "2099-11-18T23:59:59+08:00" })
   avail = 10240
-  expect((await read()).windows[0]).toMatchObject({ amount: 0, limit: 10240 })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 10240 })
   avail = 10230
-  _internal.topBalance.clear()
-  expect((await read()).windows[0]).toMatchObject({ amount: 10, limit: 10240 })
+  expect((await read()).windows[0]).toMatchObject({ name: "Credits", balance: 10230 })
 })
 
-test("an unreadable top-balance file starts from the balance read (plugins #1182)", async () => {
+test("an unreadable top-balance file cannot fabricate an allowance (plugins #1182)", async () => {
   const validTok = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
   writeFileSync(process.env.RACCOON_TOP_BALANCE_FILE, "{not json")
   startServer({
@@ -1000,7 +1000,8 @@ test("an unreadable top-balance file starts from the balance read (plugins #1182
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000, accountId: "A" }))
-  expect(u.windows[0]).toMatchObject({ amount: 0, limit: 9965 })
+  expect(u.windows[0]).toMatchObject({ name: "Credits", balance: 9965 })
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
 test("a readable balance asks setting_info nothing (plugins #520)", async () => {
@@ -3000,7 +3001,7 @@ function raccoonUsage({ balance, setting, items, bills, account = "", waf = fals
 
 const at = (ms) => new Date(Date.parse(iso(ms))).toISOString()
 
-test("WAF-era balance history keeps an estimated Credits progress window", async () => {
+test("WAF-era balance history never becomes a Credits allowance", async () => {
   writeFileSync(join(topDir, "balance-history.json"), JSON.stringify({
     "raccoon|history-account": [
       { at: "2026-12-13T00:00:00Z", amount: 8000 },
@@ -3016,12 +3017,10 @@ test("WAF-era balance history keeps an estimated Credits progress window", async
   expect(u.windows).toHaveLength(1)
   expect(u.windows[0]).toMatchObject({
     name: "Credits",
-    amount: 1700.75,
-    limit: 8000,
-    display: "1,700.75 / 8,000 · observed",
-    partial: true,
-    estimate: "observed-balance-high-water",
+    balance: 6299.25,
   })
+  expect(u.windows[0].amount).toBeUndefined()
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
 test("balance history follows Magpie's case-insensitive account key", async () => {
@@ -3039,10 +3038,10 @@ test("balance history follows Magpie's case-insensitive account key", async () =
   expect(u.windows).toHaveLength(1)
   expect(u.windows[0]).toMatchObject({
     name: "Credits",
-    amount: 2610,
-    limit: 8000,
-    display: "2,610 / 8,000 · observed",
+    balance: 5390,
   })
+  expect(u.windows[0].amount).toBeUndefined()
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
 test("a total WAF outage keeps the last observed balance without calling it current", async () => {
@@ -3059,12 +3058,12 @@ test("a total WAF outage keeps the last observed balance without calling it curr
   expect(u.windows).toHaveLength(1)
   expect(u.windows[0]).toMatchObject({
     name: "Credits",
-    amount: 2610,
-    limit: 8000,
-    display: "2,610 / 8,000 · last observed",
+    balance: 5390,
     asOf: "2026-12-14T00:00:00.000Z",
     partial: true,
   })
+  expect(u.windows[0].amount).toBeUndefined()
+  expect(u.windows[0].limit).toBeUndefined()
 })
 
 test("an oldest daily grant already spent is not reported as running out (plugins #1776)", async () => {
@@ -3217,6 +3216,9 @@ test("a full page of income bills may have left grants out, so the pool falls ba
     items,
   })
   expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 634, limit: 2100 })
+  expect(u.windows[1]).toMatchObject({ name: "Credits", balance: 1660 })
+  expect(u.windows[1].amount).toBeUndefined()
+  expect(u.windows[1].limit).toBeUndefined()
 })
 
 test("a daily pool over the live daily grants the bills list falls back to 2,100 (plugins #1807)", async () => {
@@ -3453,9 +3455,10 @@ test("a v2 cursor the vendor ignores ends the read, marked full (plugins #1833)"
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: raccoonAuth1809().access, refresh: "rt1", expires: Date.now() + 3600_000 }))
   expect(pagesRead).toBe(2)
-  // what was read may leave grants out: the pool falls back to 2,100, and no grant is counted twice
+  // what was read may leave grants out: neither pool nor aggregate invents a total
   expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 634, limit: 2100 })
-  expect(u.windows[1]).toMatchObject({ name: "Credits", limit: 1800 })
+  expect(u.windows[1]).toMatchObject({ name: "Credits", balance: 1466 })
+  expect(u.windows[1].limit).toBeUndefined()
 })
 
 test("an expired sign-in on v2 is said, not read from v1 (plugins #1833)", async () => {
@@ -3859,6 +3862,7 @@ test("usage shows split point pools and actual decimal consumption without takin
     "GET /api/web/auth/v1/entitlement_info": () => Response.json({ code: 0, data: {} }),
     "GET /api/web/points/v2/bills": (_req, url) => {
       if (url.searchParams.get("type") === "all") {
+        expect(url.searchParams.get("paging.limit")).toBe("100")
         return Response.json({ code: 0, data: { items: [
           { bill_id: "s1", points: -1.25, biz_type: "consume", consume_product_code: "work", created_at: new Date(now).toISOString() },
           { bill_id: "s2", points: -0.75, biz_type: "consume", consume_product_code: "code", created_at: new Date(now - 86400_000).toISOString() },
@@ -3880,10 +3884,10 @@ test("usage shows split point pools and actual decimal consumption without takin
     "Reward credits",
     "Points spent",
   ])
-  expect(usage.windows[1]).toMatchObject({ amount: 0.25, limit: 100 })
+  expect(usage.windows[1]).toMatchObject({ amount: 0.25, limit: 100, limitSource: "complete-income-bills" })
   expect(usage.windows[1].aside).toBeUndefined()
   expect(usage.windows.at(-1)).toMatchObject({ amount: 2, display: "2 credits", aside: true, partial: false })
-  expect(usage.consumption).toMatchObject({ amount: 2, rows: 2, byProduct: { work: 1.25, code: 0.75 } })
+  expect(usage.consumption).toMatchObject({ amount: 2, rows: 2, todayComplete: true, sevenDaysComplete: true, byProduct: { work: 1.25, code: 0.75 } })
 })
 
 // plugins #2290 (ospfx): the captcha is the user's to answer, in Raccoon's

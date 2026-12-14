@@ -5,11 +5,33 @@
   const timestamp = (value) => typeof value === "number" ? value : Date.parse(value);
   const node = (tag, className, value) => { const element = document.createElement(tag); if (className) element.className = className; element.textContent = value; return element; };
   const svgNode = (tag, attrs) => { const element = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value); return element; };
+  const duration = (from, to) => {
+    const hours = Math.max(0, (timestamp(to) - timestamp(from)) / 36e5);
+    return hours < 1 ? `${Math.max(1, Math.round(hours * 60))} 分钟` : `${number(hours)} 小时`;
+  };
+  function appendRecent(recent) {
+    for (const [key, label] of [["day", "近 24 小时"], ["week", "近 7 天"]]) {
+      const usage = recent?.[key];
+      const row = node("div", "row recent");
+      row.dataset.window = key;
+      row.append(node("span", "", label));
+      if (!usage?.measured) row.append(node("span", "muted", "等待窗口内余额变化"));
+      else row.append(node("strong", "", `${number(usage.spent)} 积分 · 占期初 ${usage.percent === null ? "—" : `${number(usage.percent)}%`}`));
+      app.append(row);
+      if (usage?.measured && (!usage.full || usage.accounts !== usage.totalAccounts)) {
+        const coverage = !usage.full ? `当前实际覆盖 ${duration(usage.from, usage.to)}` : "";
+        const accounts = usage.accounts !== usage.totalAccounts ? `${number(usage.accounts)}/${number(usage.totalAccounts)} 个账号有足够读数` : "";
+        app.append(node("p", "small coverage", [coverage, accounts].filter(Boolean).join(" · ")));
+      }
+    }
+    app.append(node("p", "small", "消耗按余额下降累计，充值和签到上涨不计入"));
+  }
   function draw(trend) {
     app.replaceChildren();
     const points = Array.isArray(trend?.points) ? trend.points : [];
     const last = points.at(-1);
     const head = node("div", "row"); head.append(node("span", "", "积分余额趋势"), node("strong", "", last ? `${number(last.amount)} 积分` : "等待余额历史")); app.append(head);
+    appendRecent(trend?.recent);
     if (points.length < 2) { app.append(node("p", "muted", "至少两次余额读取后显示曲线")); return; }
     const x0 = timestamp(points[0].at), x1 = timestamp(last.at), now = Date.now();
     const out = trend.runsOut ? timestamp(trend.runsOut) : 0;

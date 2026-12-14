@@ -78,6 +78,7 @@ function addGrouped(groups, key, points) {
 
 export function summarizePointConsumption(items, { now = Date.now(), complete = true } = {}) {
   const today = beijingDay(now)
+  const todayStart = Date.parse(`${today}T00:00:00+08:00`)
   const weekStart = now - 7 * 24 * 3600_000
   const rows = []
   const byProduct = {}
@@ -87,8 +88,11 @@ export function summarizePointConsumption(items, { now = Date.now(), complete = 
   let sevenDaysAmount = 0
   let oldest = 0
   let newest = 0
+  let coverageStart = 0
 
   for (const item of dedupePointBills(items)) {
+    const itemTimestamp = billTimestamp(item)
+    if (Number.isFinite(itemTimestamp) && (!coverageStart || itemTimestamp < coverageStart)) coverageStart = itemTimestamp
     const signed = pointNumber(item?.points)
     if (signed === undefined || signed >= 0) continue
     const points = -signed
@@ -108,7 +112,9 @@ export function summarizePointConsumption(items, { now = Date.now(), complete = 
   return {
     amount,
     today: todayAmount,
+    todayComplete: complete === true || !!(coverageStart && coverageStart <= todayStart),
     sevenDays: sevenDaysAmount,
+    sevenDaysComplete: complete === true || !!(coverageStart && coverageStart <= weekStart),
     rows: rows.length,
     complete: complete === true,
     byProduct,
@@ -141,15 +147,17 @@ export function balanceWindow(name, balance, extra = {}) {
 
 export function observedBalanceWindow(name, balance, observedTotal, { asOf = "" } = {}) {
   const total = Math.max(pointNumber(observedTotal) ?? 0, pointNumber(balance) ?? 0)
-  if (!(total > 0)) return balanceWindow(name, balance, { partial: true })
   const amount = Math.max(0, total - (pointNumber(balance) ?? 0))
   return {
-    ...creditWindow(name, amount, total, {
-      partial: true,
-      estimate: "observed-balance-high-water",
-      ...(asOf ? { asOf } : {}),
-    }),
-    display: `${formatPoints(amount)} / ${formatPoints(total)} · ${asOf ? "last observed" : "observed"}`,
+    name,
+    display: `${formatPoints(amount)} credits · ${asOf ? "last observed change" : "observed change"}`,
+    unit: "credits",
+    aside: true,
+    partial: true,
+    estimate: "observed-balance-high-water",
+    observedChange: amount,
+    observedBalance: pointNumber(balance) ?? 0,
+    ...(asOf ? { asOf } : {}),
   }
 }
 

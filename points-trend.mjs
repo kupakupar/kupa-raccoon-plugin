@@ -9,6 +9,75 @@ const historyGapMs = 5 * 60_000
 const historyKeepMs = 30 * DAY
 const historyMax = 2_000
 
+function normalizedBalancePoints(points, now) {
+  return (Array.isArray(points) ? points : [])
+    .map((point) => ({ at: pointTime(point?.at), amount: Number(point?.amount) }))
+    .filter((point) => Number.isFinite(point.at) && Number.isFinite(point.amount) && point.at <= now)
+    .sort((left, right) => left.at - right.at)
+}
+
+export function summarizeBalanceUsage(points, { now = Date.now(), windowMs = DAY } = {}) {
+  const normalized = normalizedBalancePoints(points, now)
+  const cutoff = now - windowMs
+  const before = normalized.filter((point) => point.at <= cutoff).at(-1)
+  const inside = normalized.filter((point) => point.at > cutoff)
+  const selected = before ? [before, ...inside] : inside
+  if (!inside.length || !selected.length) return { spent: 0, percent: null, samples: 0, measured: false, full: false }
+  let spent = 0
+  for (let index = 1; index < selected.length; index++) {
+    spent += Math.max(0, selected[index - 1].amount - selected[index].amount)
+  }
+  const opening = selected[0].amount
+  const measured = selected.length > 1
+  return {
+    spent: round(measured ? spent : 0),
+    percent: measured && opening > 0 ? round(spent / opening * 100) : null,
+    startBalance: round(opening),
+    endBalance: round(selected.at(-1).amount),
+    from: new Date(selected[0].at).toISOString(),
+    to: new Date(selected.at(-1).at).toISOString(),
+    samples: selected.length,
+    measured,
+    full: Boolean(before),
+  }
+}
+
+export function recentBalanceUsage(points, now = Date.now()) {
+  return {
+    day: summarizeBalanceUsage(points, { now, windowMs: DAY }),
+    week: summarizeBalanceUsage(points, { now, windowMs: 7 * DAY }),
+  }
+}
+
+function summarizeAccountsUsage(series, now, windowMs) {
+  const windows = series
+    .map((account) => summarizeBalanceUsage(account.points, { now, windowMs }))
+    .filter((usage) => usage.measured)
+  if (!windows.length) return summarizeBalanceUsage([], { now, windowMs })
+  const startBalance = windows.reduce((total, usage) => total + usage.startBalance, 0)
+  const spent = windows.reduce((total, usage) => total + usage.spent, 0)
+  return {
+    spent: round(spent),
+    percent: startBalance > 0 ? round(spent / startBalance * 100) : null,
+    startBalance: round(startBalance),
+    endBalance: round(windows.reduce((total, usage) => total + usage.endBalance, 0)),
+    from: new Date(Math.max(...windows.map((usage) => pointTime(usage.from)))).toISOString(),
+    to: new Date(Math.max(...windows.map((usage) => pointTime(usage.to)))).toISOString(),
+    samples: windows.reduce((total, usage) => total + usage.samples, 0),
+    measured: true,
+    full: windows.every((usage) => usage.full),
+    accounts: windows.length,
+    totalAccounts: series.length,
+  }
+}
+
+function recentAccountsUsage(series, now) {
+  return {
+    day: summarizeAccountsUsage(series, now, DAY),
+    week: summarizeAccountsUsage(series, now, 7 * DAY),
+  }
+}
+
 export function appendBalancePoint(history, account, amount, now = Date.now()) {
   const name = String(account || "").trim()
   const value = Number(amount)
@@ -69,10 +138,7 @@ export function fitBalanceReadings(points) {
 }
 
 export function balanceTrend(points, now = Date.now()) {
-  const normalized = (Array.isArray(points) ? points : [])
-    .map((point) => ({ at: pointTime(point?.at), amount: Number(point?.amount) }))
-    .filter((point) => Number.isFinite(point.at) && Number.isFinite(point.amount))
-    .sort((left, right) => left.at - right.at)
+  const normalized = normalizedBalancePoints(points, now + 60_000)
   const shown = normalized.filter((point) => point.at >= now - 14 * DAY && point.at <= now + 60_000)
   if (shown.length < 2) return { points: shown }
   const fit = fitBalanceReadings(shown.filter((point) => point.at >= now - 7 * DAY))
@@ -112,14 +178,19 @@ export function aggregateBalanceHistory(history, { now = Date.now(), account = "
       .sort((left, right) => left.at - right.at)
     if (points.length) series.push({ account: key.slice(key.indexOf("|") + 1), points })
   }
-  if (!series.length) return { accounts: 0, accountNames: [], points: [] }
+  if (!series.length) return { accounts: 0, accountNames: [], points: [], recent: recentBalanceUsage([], now) }
   const first = Math.max(...series.map((series) => series.points[0].at))
   const times = [...new Set(series.flatMap((series) => series.points.map((point) => point.at).filter((at) => at >= first)))].sort((a, b) => a - b)
   const points = times.map((at) => ({
     at,
     amount: series.reduce((total, series) => total + series.points.filter((point) => point.at <= at).at(-1).amount, 0),
   }))
-  return { accounts: series.length, accountNames: series.map((series) => series.account), ...balanceTrend(points, now) }
+  return {
+    accounts: series.length,
+    accountNames: series.map((series) => series.account),
+    ...balanceTrend(points, now),
+    recent: recentAccountsUsage(series, now),
+  }
 }
 
 export function createBalanceTrendReader(file, { hostFile = "" } = {}) {

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { aggregateBalanceHistory, appendBalancePoint, balanceTrend, createBalanceTrendReader, recordBalancePoint } from "./points-trend.mjs"
+import { aggregateBalanceHistory, appendBalancePoint, balanceTrend, createBalanceTrendReader, recentBalanceUsage, recordBalancePoint, summarizeBalanceUsage } from "./points-trend.mjs"
 
 const DAY = 86_400_000
 const at = (now, days) => new Date(now + days * DAY).toISOString()
@@ -44,6 +44,89 @@ test("aggregate history does not invent growth while accounts are initialized", 
     { at: now - DAY, amount: 150 },
     { at: now, amount: 120 },
   ])
+})
+
+test("recent usage separates observed spend from top-ups in day and week windows", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const points = [
+    { at: at(now, -8), amount: 1000 },
+    { at: at(now, -7), amount: 900 },
+    { at: at(now, -2), amount: 800 },
+    { at: at(now, -1), amount: 700 },
+    { at: at(now, -0.5), amount: 1000 },
+    { at: at(now, 0), amount: 950.125 },
+  ]
+  const recent = recentBalanceUsage(points, now)
+  expect(recent.day).toMatchObject({ spent: 49.875, percent: 7.125, startBalance: 700, endBalance: 950.125, full: true })
+  expect(recent.week).toMatchObject({ spent: 249.875, percent: 27.7639, startBalance: 900, endBalance: 950.125, full: true })
+})
+
+test("usage windows report partial coverage instead of inventing a baseline", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const usage = summarizeBalanceUsage([
+    { at: at(now, -0.5), amount: 100 },
+    { at: at(now, 0), amount: 90 },
+  ], { now, windowMs: DAY })
+  expect(usage).toMatchObject({ spent: 10, percent: 10, samples: 2, full: false })
+  expect(usage.from).toBe(at(now, -0.5))
+  expect(summarizeBalanceUsage([], { now })).toEqual({ spent: 0, percent: null, samples: 0, measured: false, full: false })
+  expect(summarizeBalanceUsage([{ at: at(now, -2), amount: 100 }], { now }).samples).toBe(0)
+})
+
+test("usage windows preserve decimals and leave zero-baseline percentages unavailable", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  expect(summarizeBalanceUsage([
+    { at: at(now, -1), amount: 10.55555 },
+    { at: at(now, 0), amount: 10.12345 },
+  ], { now, windowMs: 2 * DAY })).toMatchObject({ spent: 0.4321, percent: 4.0936 })
+  expect(summarizeBalanceUsage([
+    { at: at(now, -1), amount: 0 },
+    { at: at(now, -0.5), amount: 5 },
+    { at: at(now, 0), amount: 2.5 },
+  ], { now, windowMs: 2 * DAY })).toMatchObject({ spent: 2.5, percent: null, samples: 3 })
+})
+
+test("case-insensitive account history produces one recent usage total", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-recent-case-"))
+  try {
+    const file = join(dir, "raccoon-points-history.json")
+    const hostFile = join(dir, "balance-history.json")
+    writeFileSync(file, JSON.stringify({ "raccoon|Account": [{ at: at(now, 0), amount: 75 }] }))
+    writeFileSync(hostFile, JSON.stringify({ "raccoon|account": [{ at: at(now, -1), amount: 100 }] }))
+    const result = createBalanceTrendReader(file, { hostFile })({ now })
+    expect(result.accounts).toBe(1)
+    expect(result.recent.week).toMatchObject({ spent: 25, percent: 25, startBalance: 100, endBalance: 75 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("a late account's first reading does not erase another account's earlier spend", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const history = {
+    "raccoon|a": [{ at: at(now, -6), amount: 1000 }, { at: at(now, -5), amount: 400 }],
+    "raccoon|b": [{ at: at(now, -5.9), amount: 500 }, { at: at(now, 0), amount: 500 }],
+  }
+  const trend = aggregateBalanceHistory(history, { now })
+  expect(trend.points[0]).toEqual({ at: Date.parse(at(now, -5.9)), amount: 1500 })
+  expect(trend.recent.week).toMatchObject({ spent: 600, startBalance: 1500, endBalance: 900, measured: true })
+})
+
+test("recent percentages use only accounts with a measured baseline and change", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const history = {
+    "raccoon|measured": [{ at: at(now, -2), amount: 1000 }, { at: at(now, -1), amount: 750 }, { at: at(now, 0), amount: 700 }],
+    "raccoon|one-reading": [{ at: at(now, 0), amount: 5000 }],
+    "raccoon|stale": [{ at: at(now, -10), amount: 9000 }],
+  }
+  expect(aggregateBalanceHistory(history, { now }).recent.week).toMatchObject({
+    spent: 300,
+    percent: 30,
+    startBalance: 1000,
+    endBalance: 700,
+    accounts: 1,
+    totalAccounts: 3,
+    measured: true,
+  })
 })
 
 test("trend reader merges the host's existing balance history", () => {

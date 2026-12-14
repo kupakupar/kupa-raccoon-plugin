@@ -15,6 +15,12 @@
     .balance { margin-left:auto; font-size:22px; font-weight:650; font-variant-numeric:tabular-nums; }
     .subhead { display:flex; align-items:center; gap:12px; min-height:24px; color:var(--muted); }
     .forecast { margin-left:auto; text-align:right; }
+    .recent { margin:8px 0 12px; padding:8px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
+    .recent-row { display:grid; grid-template-columns:80px minmax(210px,auto) 1fr; align-items:baseline; gap:10px; padding:3px 0; }
+    .recent-row strong { font-weight:550; }
+    .recent-detail,.recent-note,.muted { color:var(--muted); }
+    .recent-detail { text-align:right; font-size:11px; }
+    .recent-note { margin-top:5px; font-size:11px; }
     select { max-width:190px; padding:3px 6px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
     svg { display:block; width:100%; height:96px; margin:8px 0 2px; overflow:visible; }
     .grid { stroke:var(--line); stroke-width:.6; vector-effect:non-scaling-stroke; }
@@ -26,7 +32,7 @@
     .dot { display:inline-block; width:6px; height:6px; margin-right:5px; border-radius:50%; background:var(--accent); }
     .empty { padding:28px 0; text-align:center; color:var(--muted); }
     .error { color:#e78591; white-space:pre-wrap; }
-    @media (max-width:480px) { .forecast { font-size:11px; } .balance { font-size:19px; } }
+    @media (max-width:480px) { .forecast { font-size:11px; } .balance { font-size:19px; } .recent-row { grid-template-columns:72px 1fr; } .recent-detail { grid-column:1 / -1; text-align:left; } }
   </style>
   <script src="chart.js" defer></script>
 </head>
