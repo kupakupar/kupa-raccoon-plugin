@@ -21,6 +21,7 @@ let topDir = null
 beforeEach(() => {
   process.env.RACCOON_MAIN_SITE_URL = "http://127.0.0.1:9"
   process.env.RACCOON_AUTO_CLAIM = "0"
+  process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "0"
   // the top balance a past host saw is kept on disk: never the real ~/.config
   topDir = mkdtempSync(join(tmpdir(), "raccoon-top-"))
   process.env.RACCOON_TOP_BALANCE_FILE = join(topDir, "raccoon-top-balance.json")
@@ -37,6 +38,7 @@ afterEach(() => {
   delete process.env.RACCOON_AUTO_CLAIM
   delete process.env.RACCOON_BOX_AGENT_CONFIG_DIR
   delete process.env.RACCOON_TOP_BALANCE_FILE
+  delete process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS
   if (topDir) rmSync(topDir, { recursive: true, force: true })
   topDir = null
   _internal.topBalance.clear()
@@ -158,6 +160,89 @@ test("streaming requests ask for a final usage frame without replacing other str
   expect(_internal.requestPointCredit("not json")).toBeNull()
 })
 
+test("a non-streaming reply gets the exact debit for its session and turn", async () => {
+  process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "100"
+  const token = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let sentHeaders
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": async (request) => {
+      sentHeaders = request.headers
+      return Response.json({ model: "sn-kimi-k3-1-pro", usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } })
+    },
+    "GET /api/web/points/v2/bills": (_request, url) => {
+      expect(url.searchParams.get("type")).toBe("all")
+      return Response.json({ code: 0, data: { items: [
+        { bill_id: "other", biz_id: "other-session:other-turn", points: -999, client_type: "desktop" },
+        { bill_id: "part-a", biz_id: `${sentHeaders.get("x-raccoon-session-id")}:${sentHeaders.get("x-raccoon-turn-id")}`, points: -0.125, client_type: "desktop" },
+        { bill_id: "part-b", biz_id: `${sentHeaders.get("x-raccoon-session-id")}:${sentHeaders.get("x-raccoon-turn-id")}`, points: -0.375, client_type: "desktop" },
+      ] } })
+    },
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: token, expires: Date.now() + 3600_000 }))
+  const response = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "x-magpie-session": "credit-json-session" },
+    body: JSON.stringify({ model: "sn-kimi-k3-1-pro", messages: [{ role: "user", content: "hello" }] }),
+  })
+  expect((await response.json()).usage.credit).toBe(0.5)
+})
+
+test("a stream keeps content and token usage, then adds its late decimal bill before DONE", async () => {
+  process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "100"
+  const token = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let sentHeaders
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": async (request) => {
+      sentHeaders = request.headers
+      const body = [
+        'data: {"model":"sn-kimi-k3-1-pro","choices":[{"delta":{"content":"ok"}}]}',
+        '',
+        'data: {"model":"sn-kimi-k3-1-pro","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":50}}}',
+        '',
+        'data: [DONE]',
+        '',
+      ].join("\n")
+      return new Response(body, { headers: { "content-type": "text/event-stream" } })
+    },
+    "GET /api/web/points/v2/bills": () => Response.json({ code: 0, data: { items: [
+      { bill_id: "debit", biz_id: `${sentHeaders.get("x-raccoon-session-id")}:${sentHeaders.get("x-raccoon-turn-id")}`, points: -0.625, client_type: "desktop" },
+    ] } }),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: token, expires: Date.now() + 3600_000 }))
+  const response = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "x-magpie-session": "credit-stream-session" },
+    body: JSON.stringify({ model: "sn-kimi-k3-1-pro", messages: [{ role: "user", content: "hello" }], stream: true }),
+  })
+  const text = await response.text()
+  const payloads = text.split(/\r?\n/).filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(5)))
+  expect(payloads[0].choices[0].delta.content).toBe("ok")
+  expect(payloads.at(-1).usage.credit).toBe(0.625)
+  expect(payloads.at(-1).usage.prompt_tokens).toBe(100)
+  expect(payloads.at(-1).usage.completion_tokens).toBe(5)
+  expect(payloads.at(-1).usage.prompt_tokens_details.cached_tokens).toBe(50)
+  expect(text).toContain("data: [DONE]")
+})
+
+test("a bill read failure leaves the original reply untouched and never invents credit", async () => {
+  process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "0"
+  const token = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": () => Response.json({ model: "sn-kimi-k3-1-pro", usage: { total_tokens: 10 } }),
+    "GET /api/web/points/v2/bills": () => new Response("", { status: 403, headers: { "x-tt-system-error": "3" } }),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: token, expires: Date.now() + 3600_000 }))
+  const response = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "x-magpie-session": "credit-failure-session" },
+    body: JSON.stringify({ model: "sn-kimi-k3-1-pro", messages: [{ role: "user", content: "hello" }] }),
+  })
+  expect((await response.json()).usage).toEqual({ total_tokens: 10 })
+})
+
 test("non-streaming responses preserve usage without inventing a point charge", async () => {
   const usage = { prompt_tokens: 100, completion_tokens: 106, total_tokens: 206, prompt_tokens_details: { cached_tokens: 50 } }
   const orig = Response.json({ model: "internal-raccoon", usage }, { headers: { "content-length": "999" } })
@@ -214,6 +299,31 @@ test("a stream remembers the reported public ID through an internal alias and a 
   expect(frames[1].model).toBe("sn-minimax-m4")
   expect(frames[2].usage).toEqual({ total_tokens: 1000 })
   expect(frames[3].usage.credit).toBe(0.09)
+})
+
+test("a late bill frame keeps the public model the service actually served", async () => {
+  process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "100"
+  const token = fakeJwt({ iss: "74350b", name: "Mason", exp: Math.floor(Date.now() / 1000) + 3600 })
+  let sentHeaders
+  startServer({
+    "POST /api/web/llm/v2/chat/completions": async (request) => {
+      sentHeaders = request.headers
+      return new Response('data: {"model":"sn-minimax-m4","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } })
+    },
+    "GET /api/web/points/v2/bills": () => Response.json({ code: 0, data: { items: [
+      { bill_id: "debit", biz_id: `${sentHeaders.get("x-raccoon-session-id")}:${sentHeaders.get("x-raccoon-turn-id")}`, points: -0.375, client_type: "desktop" },
+    ] } }),
+  })
+  const hooks = await RaccoonAuthPlugin({ client: {} })
+  const loaded = await hooks.auth.loader(async () => ({ type: "oauth", access: token, expires: Date.now() + 3600_000 }))
+  const response = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "x-magpie-session": "credit-model-session" },
+    body: JSON.stringify({ model: "sn-kimi-k3-1-pro", messages: [{ role: "user", content: "hello" }], stream: true }),
+  })
+  const frames = (await response.text()).split(/\r?\n/).filter((line) => line.startsWith("data: {")).map((line) => JSON.parse(line.slice(5)))
+  expect(frames.at(-1).model).toBe("sn-minimax-m4")
+  expect(frames.at(-1).usage.credit).toBe(0.375)
 })
 
 test("refresh 400 params_invalid_error marks signIn expired and uses details", async () => {
@@ -498,7 +608,7 @@ test("usage reports Credits window when unexpired bills account for total grante
     refresh: "rt1",
     expires: Date.now() + 3600_000,
   }))
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("9519 credits")
   // the daily pool (daily_points: 519) is reported on its own line first,
   // a detail (aside); the aggregate beside it is what routing judges
   // (plugins #2152). Of 519, b1 (expiring last) holds
@@ -551,7 +661,7 @@ test("usage asks for income bills so a busy account keeps its Credits window", a
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("5100 credits")
   expect(u.windows[0]).toMatchObject({ name: "Credits", amount: 1200, limit: 6300, display: "1200 / 6300" })
   expect(asked).toEqual([{ type: "income", limit: 200 }])
 })
@@ -667,7 +777,7 @@ test("usage falls back to paged bills when the vendor refuses type=income (plugi
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("5100 credits")
   expect(u.windows[0]).toMatchObject({ name: "Credits", amount: 1200, limit: 6300, display: "1200 / 6300" })
   expect(asked).toEqual([1000, 5000])
 })
@@ -742,7 +852,7 @@ test("a grant past expire_at the balance still holds keeps the Credits window (p
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("9623 credits")
   // d2 (expired an hour ago) is counted back; d1 is not needed and stays out
   expect(u.windows[0]).toMatchObject({
     name: "Credits",
@@ -805,7 +915,7 @@ test("a balance a little over every listed grant keeps the Credits window (plugi
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("9623 credits")
   expect(u.windows[0]).toMatchObject({ name: "Credits", amount: 0, limit: 9623, display: "0 / 9623", runsOut: 300 })
 })
 
@@ -2902,7 +3012,7 @@ test("WAF-era balance history keeps an estimated Credits progress window", async
     balance: { available_points: 6299.25 },
     items: [],
   })
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("6299.25 credits")
   expect(u.windows).toHaveLength(1)
   expect(u.windows[0]).toMatchObject({
     name: "Credits",
@@ -3150,7 +3260,7 @@ test("Credits, not the Daily pool, is what routing judges (plugins #2152)", asyn
       balance: { available_points: acct.avail, daily_points: acct.daily, reward_points: acct.rest, monthly_points: 0, topup_points: 0 },
       items: [...sixDaysOfDailyGrants(now), { bill_id: "r1", biz_type: "reward_grant", points: acct.rest }],
     })
-    expect(u.balance).toBeUndefined()
+    expect(u.balance).toBe(`${acct.avail} credits`)
     expect(u.windows.length).toBe(3)
     // the pool stays on the card as a detail, 90.2% and 93.4% as reported
     expect(u.windows[0]).toMatchObject({ name: "Daily pool", display: pool, limit: 1800, aside: true })
@@ -3187,7 +3297,7 @@ test("unread bills judge the account by its balance, not the Daily pool (plugins
     balance: { available_points: acct.avail, daily_points: acct.daily, reward_points: acct.rest, monthly_points: 0, topup_points: 0 },
     bills: () => new Response("upstream error", { status: 502 }),
   })
-  expect(u.balance).toBeUndefined()
+  expect(u.balance).toBe("9259 credits")
   expect(u.windows.length).toBe(3)
   // the bills can't say the pool's grants: 2,100 less 177 left
   expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 1923, limit: 2100, aside: true })

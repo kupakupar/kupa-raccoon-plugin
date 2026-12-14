@@ -14,6 +14,8 @@ import { dirname, join } from "node:path"
 import { claimDailyPoints } from "./claim-worker.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
+import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
+import { recordBalancePoint } from "./points-trend.mjs"
 import {
   componentPoolWindows,
   formatPoints,
@@ -22,7 +24,15 @@ import {
   pointsSpentWindow,
   summarizePointConsumption,
 } from "./points-usage.mjs"
-import { requestPointCredit } from "./points-credit.mjs"
+import {
+  BillCreditMatcher,
+  addUsageCredit,
+  creditFrame,
+  mergeUsage,
+  requestPointCredit,
+  responseCredit,
+  responseUsage,
+} from "./points-credit.mjs"
 
 const PROVIDER_ID = "raccoon"
 // Exact short ids measured with magpie#7668's double-reasoning 400:
@@ -1205,6 +1215,105 @@ function rewriteSseModel(res, requestedModel, signInHeader, models = currentCata
   return new Response(stream, { status: res.status, statusText: res.statusText, headers })
 }
 
+const billCreditTimeoutMs = () => {
+  if (process.env.RACCOON_BILL_CREDIT === "0") return 0
+  const value = Number(process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS)
+  return Number.isFinite(value) && value >= 0 ? Math.min(value, 30_000) : 8_000
+}
+
+function attachBillCredit(res, requestedModel, signInHeader, models, matcher, key, credential, account) {
+  if (!key || !matcher || billCreditTimeoutMs() <= 0 || !res.ok || !res.body) return rewriteSseModel(res, requestedModel, signInHeader, models)
+  let tracked = null
+  const track = () => tracked ??= matcher.track(key, credential, account)
+  const cancel = () => matcher.cancel(tracked)
+  const headers = new Headers(res.headers)
+  headers.set("X-Magpie-Sign-In", signInHeader)
+  const contentType = (headers.get("content-type") || "").toLowerCase()
+  if (contentType.includes("application/json")) {
+    return (async () => {
+      const text = await res.text()
+      let payload = null
+      try { payload = JSON.parse(text) } catch {}
+      if (!payload || responseCredit(payload) !== null) {
+        cancel()
+        return rewriteSseModel(new Response(text, { status: res.status, statusText: res.statusText, headers }), requestedModel, signInHeader, models)
+      }
+      const credit = await matcher.settle(track())
+      if (credit !== null) addUsageCredit(payload, credit)
+      return rewriteSseModel(new Response(JSON.stringify(payload), { status: res.status, statusText: res.statusText, headers }), requestedModel, signInHeader, models)
+    })()
+  }
+  if (!contentType.includes("text/event-stream")) return rewriteSseModel(res, requestedModel, signInHeader, models)
+
+  const decoder = new TextDecoder()
+  const encoder = new TextEncoder()
+  let buffer = ""
+  let usage = null
+  let vendorCredit = null
+  let done = false
+  let doneSent = false
+  let billed = false
+  let waiting = null
+  let responseModel = requestedModel
+  const reader = res.body.getReader()
+  const output = new ReadableStream({
+    async pull(controller) {
+      try {
+        for (;;) {
+          if (done) {
+            if (!billed && vendorCredit === null) {
+              waiting ??= matcher.settle(track())
+              const credit = await waiting
+              billed = true
+              if (credit !== null) controller.enqueue(encoder.encode(`data: ${JSON.stringify(creditFrame(responseModel, credit, usage))}\n\n`))
+            }
+            cancel()
+            if (!doneSent) {
+              doneSent = true
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+              return
+            }
+            controller.close()
+            return
+          }
+          const { value, done: ended } = await reader.read()
+          if (ended) {
+            buffer += decoder.decode()
+            done = true
+          } else buffer += decoder.decode(value, { stream: true })
+          const lines = ended ? [...buffer.split(/\r?\n/), ""] : buffer.split(/\r?\n/)
+          buffer = lines.pop() ?? ""
+          const outputLines = []
+          for (const line of lines) {
+            if (line.startsWith("data:")) {
+              const data = line.slice(5).trim()
+              if (data === "[DONE]") {
+                done = true
+                continue
+              }
+              try {
+                const payload = JSON.parse(data)
+                usage = mergeUsage(usage, responseUsage(payload))
+                const credit = responseCredit(payload)
+                if (credit !== null) vendorCredit = credit
+                if (typeof payload?.model === "string" && models.some((entry) => entry.id === payload.model)) responseModel = payload.model
+              } catch {}
+            }
+            outputLines.push(line)
+          }
+          if (outputLines.length) {
+            controller.enqueue(encoder.encode(outputLines.join("\n") + "\n"))
+            return
+          }
+        }
+      } catch (error) { cancel(); controller.error(error) }
+    },
+    async cancel(reason) { cancel(); await reader.cancel(reason).catch(() => {}) },
+  })
+  headers.delete("content-length")
+  return rewriteSseModel(new Response(output, { status: res.status, statusText: res.statusText, headers }), requestedModel, signInHeader, models)
+}
+
 // ---- Usage, Check-in & Onboarding -------------------------------------------
 
 async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
@@ -1675,6 +1784,7 @@ async function queryUsage(token, account = "") {
   return {
     ...(plan ? { plan } : {}),
     ...(proEnable && expireAt ? { until: new Date(expireAt).toISOString() } : {}),
+    balance: `${avail} credits`,
     windows,
     ...(consumption.rows ? { consumption } : {}),
     ...(observedAt ? { observedAt, stale: true } : {}),
@@ -2410,9 +2520,19 @@ function turnOf(session, body) {
 
 // ---- Plugin export ----------------------------------------------------------
 
-export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}) => {
+export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, options = {}) => {
   const usageFailures = new Map()
   const usageInFlight = new Map()
+  const pointsHistory = () => join(dirname(topBalanceFile()), "raccoon-points-history.json")
+  if (magpie) {
+    const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
+    const history = pointsHistory()
+    void startPointsPage({ port, file: history }).catch(() => {})
+    writePointsPanelSnapshot(history)
+  }
+  const billCredits = new BillCreditMatcher(async (credential) => await readBillsV2(credential.access, "all", 1), {
+    timeoutMs: billCreditTimeoutMs(),
+  })
   const saveAuth = async (next) => {
     try {
       await client?.auth?.set?.({ path: { id: PROVIDER_ID }, body: next })
@@ -2428,6 +2548,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}) =>
     const pending = queryUsage(a.access, usageAccount(a))
       .then((result) => {
         usageFailures.delete(key)
+        if (magpie && !result.stale) {
+          const amount = Number.parseFloat(String(result.balance ?? "").replace(/,/g, ""))
+          if (Number.isFinite(amount)) recordBalancePoint(pointsHistory(), usageAccount(a), amount)
+          writePointsPanelSnapshot(pointsHistory())
+        }
         return result
       })
       .catch((error) => {
@@ -2590,6 +2715,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}) =>
               parsedBody = JSON.parse(bodyText)
             }
 
+            let creditKey = ""
+            let creditAccount = ""
             const sendOnce = (cred) => {
               // the conversation is read from what the host sent; what goes
               // to Raccoon is the desktop client's own headers, never the
@@ -2601,7 +2728,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}) =>
               if (session) {
                 headers.set("X-RACCOON-Session-ID", session)
                 const turn = turnOf(session, parsedBody)
-                if (turn) headers.set("X-RACCOON-Turn-ID", turn)
+                if (turn) {
+                  headers.set("X-RACCOON-Turn-ID", turn)
+                  creditKey = `${session}:${turn}`
+                  creditAccount = cred?.uid || cred?.accountId || cred?.access
+                }
               }
               return raccoonFetch(req ? req.url : input, {
                 ...init,
@@ -2626,7 +2757,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}) =>
             const signInState = refusal ? await signInAfterChat401(refusal, a) : didRenew && res.ok ? "renewed" : "kept"
             const restricted = await restrictedAnswer(res, signInState, a?.access)
             if (restricted) return restricted
-            return rewriteSseModel(res, requestedModel, signInState, models)
+            return attachBillCredit(res, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount)
           },
         }
       },

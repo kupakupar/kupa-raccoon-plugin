@@ -7,7 +7,7 @@ OpenCode & Magpie provider plugin for **SenseTime Raccoon (displayed as `kupa小
 In Magpie, open **Plugins → Discover**, search for **`kupa-raccoon-plugin`**, and install it. You can also install from the terminal:
 
 ```sh
-magpie plugin add kupa-raccoon-plugin
+magpie plugin add github:kupakupar/kupa-raccoon-plugin
 ```
 
 The provider keeps the protocol ID `raccoon`, so existing Raccoon account records and routes can be reused. After installation, sign in and enable **automatic check-in** on the provider's account card. The claim worker runs in a headless browser by default.
@@ -20,6 +20,7 @@ This independent package is derived from the Raccoon provider in [magpie-communi
 bun install
 bun test
 node claim-worker.browser.smoke.mjs
+node points-page.browser.smoke.mjs
 ```
 
 The browser smoke test uses an existing Edge installation on Windows and Chrome elsewhere. Set `RACCOON_TEST_BROWSER_EXECUTABLE_PATH` or `RACCOON_TEST_BROWSER_CHANNEL` to select another installed browser. Unit tests use local fixtures and do not require a Raccoon account.
@@ -44,7 +45,8 @@ The browser smoke test uses an existing Edge installation on Windows and Chrome 
 - **An account Raccoon restricted**: a chat refused with code `200109` (HTTP 429, "检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除，期间不支持提前恢复") goes back as a 429 in Raccoon's words with `resets_at` 3 hours on in the error and `Retry-After: 10800`, so magpie rests that account for 3 hours instead of asking it again a minute later (#1839). The restriction is Raccoon's and can't be lifted sooner from here. Any other 429 goes on as Raccoon said it.
 - **The desktop client's request headers** ([#2290](https://github.com/magpie-community/plugins/issues/2290)): a chat goes with the headers Raccoon's desktop client 1.3.0 sends its chats with (its bundled agent's openai-python 2.8.0: `User-Agent: AsyncOpenAI/Python 2.8.0` and the `X-Stainless-*` headers, and the client's `x-client-name`, `x-client-platform` (`desktop-macos-arm64`), `x-client-version` (`v1.3.0`), `x-client-os-version` and `x-client-channel: official`), and none of the host's or the agent's own (an agent's User-Agent, its SDK's headers).
 - **Response model**: when JSON or SSE reports a different public ID in the catalog, keep that ID, including on a later usage-only frame. Internal names are mapped back to the last public ID or the requested model for client compatibility.
-- **Per-request points without invented precision**: a service-provided `usage.credit` is passed through unchanged, including zero and decimal values. When the service omits it, the plugin does not turn token counts or catalog multipliers into a charge: no public per-request formula or cache discount has been established, and Magpie treats `usage.credit` as the vendor's actual debit rather than an estimate. Such request rows therefore show token usage without a synthetic point value. Recorded debits remain available as negative bill rows in **Points spent**, subject to the vendor's billing delay. Historical rows are not backfilled.
+- **Per-request points from the real bill**: a service-provided `usage.credit` is passed through unchanged, including zero and decimal values. When it is omitted, the plugin associates the request's `<session>:<turn>` with the desktop debit rows in `/points/v2/bills`, sums distinct `bill_id` values, and adds the resulting `usage.credit` before the response finishes. The default wait is 8 seconds (`RACCOON_BILL_CREDIT_TIMEOUT_MS`, capped at 30 seconds); `RACCOON_BILL_CREDIT=0` disables this lookup. A missing, ambiguous, refused or late bill leaves the response unchanged rather than inventing a charge. Historical rows are not backfilled.
+- **Points trend**: the plugin records each successful available-points reading, including accounts with allowance windows, in its local `raccoon-points-history.json`. The **Raccoon points trend** page shows 14 days of readings, a seven-day least-squares trend after the latest top-up, average daily consumption and the estimated run-out time. The Usage panel reads a local point-only snapshot. At least two balance reads are needed for a curve; the local HTTP service listens on `127.0.0.1:34783` by default, and the plugin option `port` can move it. No credential is exposed to the page.
 - **Conversation and turn headers**: every chat request names its conversation (`X-RACCOON-Session-ID`) and turn (`X-RACCOON-Turn-ID`) the way the desktop client does. The session is the host's own when it names one; otherwise it is derived from the account and the conversation's first user message, so every turn of that conversation sends the same id.
 - **The card's name**: the account's own phone number (`138****8000`), read once per token from `/api/web/auth/v1/user_info` with the JWT the sign-in holds. `accountId` stays the account's identity (the JWT's `Raccoon-pu-<uuid>`, or the desktop app's name) — magpie keys the user's own name for the account, its proxy, model picks and a gateway key's list by it, so it never changes. The card shows usage's `user`, which is the phone once a sign-in or renewal has read it. A failed read changes nothing and never costs a sign-in.
 
@@ -133,7 +135,8 @@ kupa小浣熊（SenseTime Raccoon / `xiaohuanxiong.com`）OpenCode & Magpie 提�
 - **被小浣熊临时限制的账号**：聊天请求被拒、错误码 `200109`（HTTP 429，「检测到异常调用或非官方客户端访问，账号已临时限制使用……」）时，原样保留小浣熊的提示，并在错误里带上 3 小时后的 `resets_at` 和 `Retry-After: 10800`，magpie 会让这个账号休息 3 小时，而不是一分钟后再去请求（#1839）。限制在小浣熊那边，这里无法提前解除。其他 429 照原样返回。
 - **桌面客户端的请求头**（[#2290](https://github.com/magpie-community/plugins/issues/2290)）：聊天请求带的是小浣熊桌面客户端 1.3.0 发聊天时的请求头（客户端内置 agent 的 openai-python 2.8.0：`User-Agent: AsyncOpenAI/Python 2.8.0` 和 `X-Stainless-*`，以及客户端的 `x-client-name`、`x-client-platform`（`desktop-macos-arm64`）、`x-client-version`（`v1.3.0`）、`x-client-os-version`、`x-client-channel: official`），不再带宿主或 agent 自己的请求头（agent 的 User-Agent、它所用 SDK 的请求头）。
 - **响应模型 ID**：JSON 和 SSE 若返回目录中另一个公开模型，保留该 ID；后续仅含用量的流式帧沿用该公开 ID。内部名称才兼容映射为最近的公开 ID 或请求模型。
-- **单次请求积分不伪造精度**：上游返回 `usage.credit` 时原样透传，包括 0 和小数；上游未返回时，不再把 token 数或目录倍率换算成积分。公开信息不足以确定逐请求公式或缓存折扣，而 Magpie 会把 `usage.credit` 当作厂商实扣，而不是估算值。因此这类请求只显示 token 用量，不再显示插件生成的积分。实际扣分以 **Points spent** 中的负数账单为准，并受厂商入账延迟影响。旧请求不回填。
+- **单次请求按真实账单显示积分**：上游返回 `usage.credit` 时原样透传，包括 0 和小数；未返回时，插件用请求的 `<session>:<turn>` 关联 `/points/v2/bills` 中的桌面端负数账单，按不同 `bill_id` 求和，并在响应结束前补上 `usage.credit`。默认最多等待 8 秒（`RACCOON_BILL_CREDIT_TIMEOUT_MS`，上限 30 秒）；设 `RACCOON_BILL_CREDIT=0` 可关闭。账单缺失、归属不明确、读取被拒或超时都保持原响应，不按 token 或倍率伪造消耗，旧请求不回填。
+- **积分趋势图**：插件把每次成功读取的可用积分（包括已有额度窗口的账号）记录到本机 `raccoon-points-history.json`。「kupa小浣熊积分趋势」页展示近 14 天余额点、最近一次充值后的 7 天最小二乘趋势、日均消耗和预计用完时间；「用量」页面板读取只含积分点的本地快照。至少两次余额读取后才有曲线。本地 HTTP 服务默认仅监听 `127.0.0.1:34783`，可通过插件选项 `port` 修改；页面拿不到账号凭据。
 - **会话与轮次请求头**：每个聊天请求按桌面客户端的方式带上会话 id（`X-RACCOON-Session-ID`）和轮次 id（`X-RACCOON-Turn-ID`）。宿主给了会话时直接用宿主给的；没有时由账号和首条用户消息派生，同一会话的每一轮都发同一个 id。
 
 
