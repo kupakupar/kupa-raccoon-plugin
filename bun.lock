@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 1,
+  "configVersion": 0,
+  "workspaces": {
+    "": {
+      "name": "kupa-raccoon-plugin",
+      "dependencies": {
+        "playwright-core": "1.66.0",
+      },
+    },
+  },
+  "packages": {
+    "playwright-core": ["playwright-core@1.66.0", "", { "bin": "cli.js" }, "sha512-VjAtmvoI0E5oNYeas7l4sVNybr2Q0fW67YLQGdXQgYvG4YV2DivtSDRaKnVuJuRYhqE6lBs/Mbq7B0FELupSjA=="],
+  }
+}

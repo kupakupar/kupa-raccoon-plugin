@@ -1,0 +1,244 @@
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { createServer } from "node:http"
+import { dirname } from "node:path"
+import { fileURLToPath } from "node:url"
+import { claimDailyPoints } from "./claim-worker.mjs"
+import { fakeCaptchaSdk } from "./claim-worker.fixture.mjs"
+const directory = dirname(fileURLToPath(import.meta.url))
+const fixtureModule = fileURLToPath(new URL("./claim-worker.fixture.mjs", import.meta.url))
+const executablePath = process.env.RACCOON_TEST_BROWSER_EXECUTABLE_PATH
+const channel = process.env.RACCOON_TEST_BROWSER_CHANNEL || (executablePath ? "" : process.platform === "win32" ? "msedge" : "chrome")
+process.env.RACCOON_TEST_PLAYWRIGHT_MODULE ||= fileURLToPath(new URL("./node_modules/playwright-core/index.mjs", import.meta.url))
+
+function readBody(request) {
+  return new Promise((resolveBody, reject) => {
+    const chunks = []
+    request.on("data", (chunk) => chunks.push(chunk))
+    request.on("end", () => {
+      try { resolveBody(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")) } catch (error) { reject(error) }
+    })
+    request.on("error", reject)
+  })
+}
+
+async function runScenario(name, scenario) {
+  const claims = []
+  const prepares = []
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    if (url.pathname === "/work/home") {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" })
+      response.end("<!doctype html><html><body><main>本地验证码测试</main></body></html>")
+      return
+    }
+    if (url.pathname === "/api/web/office/v3/setting_info") {
+      if (scenario.wafSettingInfo) {
+        response.writeHead(403, { "proxy-status": "9999999403061000" })
+        response.end()
+        return
+      }
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end(JSON.stringify({ code: 0, data: {
+        daily_point_claim: { enabled: true, status: "claimable" },
+        available_points: 100,
+      } }))
+      return
+    }
+    if (url.pathname === "/api/web/points/v2/daily-claim/prepare") {
+      const number = prepares.length + 1
+      prepares.push(number)
+      response.writeHead(200, { "content-type": "application/json" })
+      response.end(JSON.stringify({ code: 0, data: {
+        claim_token: `synthetic-claim-${number}`,
+        scene_id: "synthetic-scene",
+      } }))
+      return
+    }
+    if (url.pathname === "/api/web/points/v2/daily-claim") {
+      const body = await readBody(request)
+      const number = claims.length + 1
+      claims.push({ ...body, captcha_param: "[fixture proof]" })
+      const outcome = await scenario.claim?.({ number, body, request, response })
+      if (outcome === "handled") return
+      response.writeHead(outcome?.status || 200, { "content-type": "application/json" })
+      response.end(JSON.stringify(outcome?.payload || {
+        code: 0,
+        data: { status: "claimed", granted_points: 300, available_points: 400 },
+      }))
+      return
+    }
+    response.writeHead(404).end()
+  })
+  await new Promise((resolveListen, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", resolveListen)
+  })
+  const address = server.address()
+  const origin = `http://127.0.0.1:${address.port}`
+  globalThis.__raccoonClaimFixtureSdk = fakeCaptchaSdk(scenario.sdk)
+  let browser = globalThis.__raccoonClaimFixtureBrowser
+  const idle = []
+  const deadline = setTimeout(() => {
+    server.closeAllConnections()
+    ;(globalThis.__raccoonClaimFixtureBrowser || browser)?.close().catch(() => {})
+  }, 45_000)
+  try {
+    const result = await claimDailyPoints({
+      access: "synthetic-access-token",
+      refresh: "synthetic-refresh-token",
+      headless: true,
+      channel,
+      executablePath,
+      origin,
+      playwrightModule: fixtureModule,
+    })
+    browser = globalThis.__raccoonClaimFixtureBrowser
+    await scenario.assert({ result, claims, prepares, browser })
+    return { name, ok: true, prepares: prepares.length, claims: claims.length }
+  } catch (error) {
+    browser = browser || globalThis.__raccoonClaimFixtureBrowser
+    if (scenario.rejected) {
+      await scenario.rejected({ error, claims, prepares, browser })
+      return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
+    }
+    throw new Error(`${name}: ${error.stack || error}`)
+  } finally {
+    clearTimeout(deadline)
+    browser = browser || globalThis.__raccoonClaimFixtureBrowser
+    for (const page of browser?.contexts().flatMap((context) => context.pages()) || []) {
+      idle.push({
+        request: page.listenerCount("request"),
+        response: page.listenerCount("response"),
+        failed: page.listenerCount("requestfailed"),
+      })
+    }
+    assert.ok(idle.every((counts) => counts.request === 0 && counts.response === 0 && counts.failed === 0), JSON.stringify(idle))
+    assert.ok(browser, `${name}: no browser object was retained`)
+    await browser?.close().catch(() => {})
+    assert.equal(browser.listenerCount("disconnected"), 0, `${name}: browser close listeners leaked`)
+    server.closeAllConnections()
+    await new Promise((resolveClose) => server.close(resolveClose))
+    delete globalThis.__raccoonClaimFixtureSdk
+    delete globalThis.__raccoonClaimFixtureBrowser
+  }
+}
+
+const claimed = { code: 0, data: { status: "claimed", granted_points: 300, available_points: 400 } }
+const scenarios = {
+  "waf-setting-info": {
+    wafSettingInfo: true,
+    sdk: { mode: "silent" },
+    async assert({ result, claims, prepares }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+    },
+  },
+  silent: {
+    sdk: { mode: "silent" },
+    async assert({ result, claims, prepares }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(result.grantedPoints, 300)
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+      assert.equal(claims[0].claim_token, "synthetic-claim-1")
+    },
+  },
+  expired: {
+    sdk: { mode: "silent" },
+    claim({ number }) {
+      return { payload: number === 1 ? { code: 1000203, message: "claim token expired" } : claimed }
+    },
+    async assert({ result, claims, prepares }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 2)
+      assert.deepEqual(claims.map((claim) => claim.claim_token), ["synthetic-claim-1", "synthetic-claim-2"])
+    },
+  },
+  "expired-limit": {
+    sdk: { mode: "silent" },
+    claim() { return { payload: { code: 1000207, message: "claim token expired" } } },
+    rejected({ error, claims, prepares }) {
+      assert.equal(error.code, 1000207)
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 2)
+    },
+  },
+  slider: {
+    sdk: { mode: "slider" },
+    async assert({ result, claims }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 1)
+    },
+  },
+  "sdk-error": {
+    sdk: { mode: "silent", error: true },
+    rejected({ error, claims }) {
+      assert.equal(error.code, "CAPTCHA_SDK_ERROR")
+      assert.equal(claims.length, 0)
+    },
+  },
+  closed: {
+    sdk: { mode: "silent", close: true },
+    rejected({ error, claims }) {
+      assert.equal(error.code, "CAPTCHA_CLOSED")
+      assert.equal(claims.length, 0)
+    },
+  },
+  network: {
+    sdk: { mode: "silent" },
+    claim({ request, response }) {
+      request.socket.destroy()
+      return "handled"
+    },
+    rejected({ error, claims }) {
+      assert.match(error.message, /每日积分领取请求失败/)
+      assert.ok(claims.length <= 2)
+    },
+  },
+  abort: {
+    sdk: { mode: "silent", abort: true },
+    rejected({ error, claims }) {
+      assert.equal(error.code, "CAPTCHA_REQUEST_ERROR")
+      assert.equal(claims.length, 0)
+    },
+  },
+}
+
+async function main() {
+  const name = process.argv[2]
+  if (name) {
+    const scenario = scenarios[name]
+    assert.ok(scenario, `未知场景 ${name}`)
+    const result = await runScenario(name, scenario)
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+    return
+  }
+  const results = []
+  for (const scenarioName of Object.keys(scenarios)) {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), scenarioName], {
+      cwd: directory,
+      env: { ...process.env },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.on("data", (chunk) => { stdout += chunk })
+    child.stderr.on("data", (chunk) => { stderr += chunk })
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill()
+    }, 60_000)
+    const exitCode = await new Promise((resolveExit) => child.once("exit", resolveExit))
+    clearTimeout(timer)
+    assert.equal(timedOut, false, `${scenarioName} timed out`)
+    assert.equal(exitCode, 0, `${scenarioName}: ${stdout}\n${stderr}`)
+    results.push(JSON.parse(stdout.trim().split(/\r?\n/).at(-1)))
+    process.stdout.write(`${JSON.stringify(results.at(-1))}\n`)
+  }
+  process.stdout.write(`Browser smoke: ${results.length} passed, 0 failed\n`)
+}
+
+await main()
