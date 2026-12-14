@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
-import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, dismissBlockingNotices, dismissUpdateDialog, resultFromClaim } from "./claim-worker.mjs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, resultFromClaim, runPreparedClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
@@ -89,12 +92,71 @@ test("maps already_claimed to done without claiming again", () => {
 })
 
 test("keeps vendor claim error codes for retry handling", () => {
-  expect(() => resultFromClaim({ code: 1000205, message: "processing" }, 409)).toThrow("processing")
+  for (const code of [1000205, 1000206]) {
+    expect(() => resultFromClaim({ code, message: "processing" }, 409)).toThrow("processing")
+    try {
+      resultFromClaim({ code, message: "processing" }, 409)
+    } catch (error) {
+      expect(error.code).toBe(code)
+      expect(error.status).toBe(409)
+    }
+  }
+})
+
+test("waits at least two seconds after CAPTCHA initialization before clicking", async () => {
+  const calls = []
+  const events = {
+    async beginAttempt() { calls.push("beginAttempt") },
+    async next() {
+      calls.push("next")
+      return { kind: "response", status: 200, payload: { code: 0, data: { status: "claimed" } } }
+    },
+    async settleBusinessCallback() { calls.push("settleBusinessCallback") },
+    dispose() { calls.push("dispose") },
+  }
+  const page = {
+    locator(selector) {
+      return { async click() { calls.push(`click:${selector}`) } }
+    },
+  }
+  const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+    async initialize() { calls.push("initialize") },
+    async wait(milliseconds) { calls.push(`wait:${milliseconds}`) },
+    random: () => 0,
+    createAttemptQueue: () => events,
+  })
+  expect(result.outcome).toBe("claimed")
+  expect(calls).toEqual([
+    "initialize",
+    "wait:2000",
+    "beginAttempt",
+    "click:#raccoon-protocol-captcha-button",
+    "next",
+    "settleBusinessCallback",
+    "dispose",
+  ])
+})
+
+test("outer failure diagnostics retain the slider attempts", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "raccoon-captcha-debug-"))
+  const previous = process.env.RACCOON_CLAIM_DEBUG_DIR
+  process.env.RACCOON_CLAIM_DEBUG_DIR = directory
   try {
-    resultFromClaim({ code: 1000205, message: "processing" }, 409)
-  } catch (error) {
-    expect(error.code).toBe(1000205)
-    expect(error.status).toBe(409)
+    const error = Object.assign(new Error("synthetic failure"), {
+      captchaAttempts: [{ attempt: 1, status: 200, code: 1000201 }],
+    })
+    const page = {
+      screenshot: async () => {},
+      locator: () => ({ innerText: async () => "synthetic page" }),
+      content: async () => "<html>synthetic</html>",
+    }
+    await debugFailure(page, error, [])
+    const diagnostic = JSON.parse(readFileSync(join(directory, "captcha-failure.json"), "utf8"))
+    expect(diagnostic.attempts).toEqual([{ attempt: 1, status: 200, code: 1000201 }])
+  } finally {
+    if (previous === undefined) delete process.env.RACCOON_CLAIM_DEBUG_DIR
+    else process.env.RACCOON_CLAIM_DEBUG_DIR = previous
+    rmSync(directory, { recursive: true, force: true })
   }
 })
 

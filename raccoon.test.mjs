@@ -47,6 +47,7 @@ afterEach(() => {
   _internal.unsaved.clear()
   _internal.claimInFlight.clear()
   _internal.checkInInFlight.clear()
+  _internal.resetClaimRetries()
   _internal.onboardingLedger.clear()
   _internal.desktopOnboardingSettled.clear()
 })
@@ -3754,6 +3755,41 @@ test("a WAF-refused setting_info still runs the official claim worker", async ()
   expect(calls.settingInfo).toBe(1)
 })
 
+test("a WAF-refused setting_info does not reopen CAPTCHA when today's daily grant is already billed", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  const today = _internal.beijingTodayKey()
+  const calls = raccoon2211Server({
+    claim: claimable(),
+    bills: () => [dailyGrant("d-t", today)],
+    wafSettingInfo: true,
+  })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({ client: {}, claimRunner: async () => { runnerCalls += 1 } })
+  const result = await hooks.auth.checkin(async () => raccoonAuth1809())
+  expect(result).toMatchObject({ outcome: "done" })
+  expect(result.message).toContain("已签到")
+  expect(runnerCalls).toBe(0)
+  expect(calls.settingInfo).toBe(1)
+})
+
+test("today's billed grant still settles onboarding without opening CAPTCHA", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  const today = _internal.beijingTodayKey()
+  raccoon2211Server({
+    claim: claimable(),
+    bills: () => [dailyGrant("d-t", today)],
+    granted: true,
+    wafSettingInfo: true,
+  })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({ client: {}, claimRunner: async () => { runnerCalls += 1 } })
+  const result = await hooks.auth.checkin(async () => ({ ...raccoonAuth1809(), onboardingSettled: false }))
+  expect(result).toMatchObject({ outcome: "claimed", credit: 3000 })
+  expect(result.message).toContain("桌面端首次登录奖励")
+  expect(result.message).not.toContain("待领取")
+  expect(runnerCalls).toBe(0)
+})
+
 test("the production CAPTCHA browser queue runs one account at a time", async () => {
   let active = 0
   let peak = 0
@@ -3821,6 +3857,138 @@ test("a CAPTCHA worker failure is retryable and keeps the manual claim instructi
   expect(result.message).toContain("playwright-core is unavailable")
   expect(result.message).toContain("每日积分领取")
   expect(Date.parse(result.until)).toBeGreaterThan(Date.now())
+})
+
+test("automatic claim retries back off exponentially and cap at four hours", () => {
+  const now = Date.now()
+  const expected = [30 * 60_000, 60 * 60_000, 2 * 60 * 60_000, 4 * 60 * 60_000, 4 * 60 * 60_000]
+  for (const delay of expected) {
+    expect(_internal.scheduleClaimRetry("uid:backoff-test", { now }) - now).toBe(delay)
+  }
+  expect(_internal.claimRetryBlock("uid:backoff-test", now + 1)).toEqual({
+    kind: "account",
+    retryAt: now + 4 * 60 * 60_000,
+  })
+})
+
+test("an account inside its retry window does not start another browser", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  raccoon2211Server({ claim: claimable(), bills: () => [] })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({
+    client: {},
+    claimRunner: async () => {
+      runnerCalls += 1
+      return { outcome: "captcha", message: "验证失败，请重新验证" }
+    },
+  })
+  const first = await hooks.auth.checkin(async () => raccoonAuth1809())
+  const second = await hooks.auth.checkin(async () => raccoonAuth1809())
+  expect(first.outcome).toBe("failed")
+  expect(second.outcome).toBe("failed")
+  expect(second.message).toContain("退避期")
+  expect(second.until).toBe(first.until)
+  expect(runnerCalls).toBe(1)
+})
+
+test("concurrent production-style claims open the global circuit before a fourth browser launch", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  raccoon2211Server({ claim: claimable(), bills: () => [] })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({
+    client: {},
+    claimRunner: async () => {
+      runnerCalls += 1
+      return { outcome: "captcha", message: "阿里云验证码未接受滑块验证" }
+    },
+  }, { serializeClaimRunner: true })
+  const auth = (index) => async () => ({
+    ...raccoonAuth1809(),
+    access: fakeJwt({ iss: `7400${index}`, exp: Math.floor(Date.now() / 1000) + 3600 }),
+  })
+  const results = await Promise.all(Array.from({ length: 4 }, (_, index) => hooks.auth.checkin(auth(index))))
+  expect(results.every((result) => result.outcome === "failed")).toBe(true)
+  expect(_internal.claimCircuit.accounts.size).toBe(3)
+  expect(_internal.claimCircuit.retryAt).toBeGreaterThan(Date.now())
+  const blocked = results.find((result) => result.message.includes("全局暂停"))
+  expect(blocked).toBeDefined()
+  expect(blocked.message).toContain("全局暂停")
+  expect(Date.parse(blocked.until)).toBe(_internal.claimCircuit.retryAt)
+  expect(runnerCalls).toBe(3)
+})
+
+test("manual additional terms stop automatic retry instead of scheduling another CAPTCHA", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  raccoon2211Server({ claim: claimable(), bills: () => [] })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({
+    client: {},
+    claimRunner: async () => {
+      runnerCalls += 1
+      return {
+        outcome: "captcha",
+        manualAction: "terms",
+        message: "小浣熊要求先处理附加服务条款；插件不会代为同意。",
+      }
+    },
+  })
+  const result = await hooks.auth.checkin(async () => raccoonAuth1809())
+  expect(result.outcome).toBe("captcha")
+  expect(result.until).toBeUndefined()
+  expect(result.message).toContain("附加服务条款")
+  expect(result.message).toContain("每日积分领取")
+  expect(runnerCalls).toBe(1)
+  expect(_internal.claimRetryState.size).toBe(0)
+  expect(_internal.claimCircuit.accounts.size).toBe(0)
+})
+
+test("a CAPTCHA success clears the consecutive-account circuit streak", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  raccoon2211Server({ claim: claimable(), bills: () => [] })
+  const outcomes = [
+    { outcome: "captcha", message: "验证失败，请重新验证" },
+    { outcome: "captcha", message: "验证失败，请重新验证" },
+    { outcome: "claimed", grantedPoints: 300 },
+  ]
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({
+    client: {},
+    claimRunner: async () => outcomes[runnerCalls++],
+  }, { serializeClaimRunner: true })
+  for (let index = 0; index < outcomes.length; index++) {
+    await hooks.auth.checkin(async () => ({
+      ...raccoonAuth1809(),
+      access: fakeJwt({ iss: `7410${index}`, exp: Math.floor(Date.now() / 1000) + 3600 }),
+    }))
+  }
+  expect(runnerCalls).toBe(3)
+  expect(_internal.claimCircuit.accounts.size).toBe(0)
+  expect(_internal.claimCircuit.retryAt).toBe(0)
+})
+
+test("ordinary worker errors back off only their own accounts and never open the CAPTCHA circuit", async () => {
+  delete process.env.RACCOON_AUTO_CLAIM
+  raccoon2211Server({ claim: claimable(), bills: () => [] })
+  let runnerCalls = 0
+  const hooks = await RaccoonAuthPlugin({
+    client: {},
+    claimRunner: async () => {
+      runnerCalls += 1
+      if (runnerCalls <= 3) throw new Error("network unavailable")
+      return { outcome: "claimed", grantedPoints: 300 }
+    },
+  }, { serializeClaimRunner: true })
+  const results = []
+  for (let index = 0; index < 4; index++) {
+    results.push(await hooks.auth.checkin(async () => ({
+      ...raccoonAuth1809(),
+      access: fakeJwt({ iss: `7420${index}`, exp: Math.floor(Date.now() / 1000) + 3600 }),
+    })))
+  }
+  expect(results.map((result) => result.outcome)).toEqual(["failed", "failed", "failed", "claimed"])
+  expect(runnerCalls).toBe(4)
+  expect(_internal.claimCircuit.accounts.size).toBe(0)
+  expect(_internal.claimCircuit.retryAt).toBe(0)
 })
 
 test("an onboarding grant never hides a failed daily claim", async () => {

@@ -188,9 +188,10 @@ export class ClaimAttemptQueue {
   }
 }
 
-async function debugFailure(page, error, attempts) {
+export async function debugFailure(page, error, attempts = []) {
   const debugDir = process.env.RACCOON_CLAIM_DEBUG_DIR
   if (!debugDir) return
+  const retainedAttempts = attempts.length ? attempts : error?.captchaAttempts || []
   mkdirSync(debugDir, { recursive: true })
   await page.screenshot({ path: join(debugDir, "captcha-failure.png"), fullPage: true }).catch(() => {})
   const body = await page.locator("body").innerText().catch(() => "")
@@ -199,7 +200,7 @@ async function debugFailure(page, error, attempts) {
   writeFileSync(join(debugDir, "captcha-failure.html"), html)
   writeFileSync(join(debugDir, "captcha-failure.json"), JSON.stringify({
     error: { code: error.code, status: error.status, message: error.message },
-    attempts,
+    attempts: retainedAttempts,
   }, null, 2))
 }
 
@@ -266,7 +267,8 @@ async function dragSlider(page, events) {
       await events.settleBusinessCallback()
       return result
     } catch (error) {
-      await debugFailure(page, error, attempts)
+      error.captchaAttempts ||= attempts
+      await debugFailure(page, error)
       throw error
     }
   }
@@ -449,10 +451,16 @@ async function initializeCaptcha(page, access, claimToken) {
   }
 }
 
-async function runPreparedClaim(page, access, prepared) {
-  const events = new ClaimAttemptQueue(page)
+export async function runPreparedClaim(page, access, prepared, {
+  initialize = initializeCaptcha,
+  wait = (milliseconds) => page.waitForTimeout(milliseconds),
+  random = Math.random,
+  createAttemptQueue = (value) => new ClaimAttemptQueue(value),
+} = {}) {
+  const events = createAttemptQueue(page)
   try {
-    await initializeCaptcha(page, access, prepared.claim_token)
+    await initialize(page, access, prepared.claim_token)
+    await wait(2_000 + Math.floor(random() * 500))
     await events.beginAttempt()
     await page.locator("#raccoon-protocol-captcha-button").click()
     const first = await events.next({

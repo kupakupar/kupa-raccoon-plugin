@@ -1794,7 +1794,54 @@ const onboardingLedger = new OnboardingLedger(() => join(dirname(topBalanceFile(
 // asked again (its until): the grant can come later in the day, and a
 // plugin's inactive is otherwise settled for the Beijing day from noon on.
 const CHECKIN_RECHECK_MS = 30 * 60_000
-const CLAIM_RETRY_MS = 10 * 60_000
+const CLAIM_RETRY_STEPS_MS = Object.freeze([30 * 60_000, 60 * 60_000, 2 * 60 * 60_000, 4 * 60 * 60_000])
+const CLAIM_CIRCUIT_ACCOUNT_LIMIT = 3
+const CLAIM_CIRCUIT_PAUSE_MS = 30 * 60_000
+const claimRetryState = new Map()
+const claimCircuit = { accounts: new Set(), retryAt: 0 }
+
+function claimRetryDelayMs(failures) {
+  const index = Math.max(0, Math.min(CLAIM_RETRY_STEPS_MS.length - 1, Number(failures) - 1 || 0))
+  return CLAIM_RETRY_STEPS_MS[index]
+}
+
+function claimRetryBlock(account, now = Date.now()) {
+  if (claimCircuit.retryAt && claimCircuit.retryAt <= now) {
+    claimCircuit.accounts.clear()
+    claimCircuit.retryAt = 0
+  }
+  if (claimCircuit.retryAt > now) return { kind: "circuit", retryAt: claimCircuit.retryAt }
+  const retryAt = Number(claimRetryState.get(account)?.retryAt) || 0
+  return retryAt > now ? { kind: "account", retryAt } : null
+}
+
+function scheduleClaimRetry(account, { captchaRejected = false, now = Date.now() } = {}) {
+  const failures = (Number(claimRetryState.get(account)?.failures) || 0) + 1
+  let retryAt = now + claimRetryDelayMs(failures)
+  claimRetryState.set(account, { failures, retryAt })
+  if (captchaRejected && account) {
+    claimCircuit.accounts.add(account)
+    if (claimCircuit.accounts.size >= CLAIM_CIRCUIT_ACCOUNT_LIMIT) {
+      claimCircuit.retryAt = Math.max(claimCircuit.retryAt, now + CLAIM_CIRCUIT_PAUSE_MS)
+      retryAt = Math.max(retryAt, claimCircuit.retryAt)
+    }
+  }
+  return retryAt
+}
+
+function clearClaimRetry(account, { captchaSolved = false } = {}) {
+  claimRetryState.delete(account)
+  if (captchaSolved) {
+    claimCircuit.accounts.clear()
+    claimCircuit.retryAt = 0
+  }
+}
+
+function resetClaimRetries() {
+  claimRetryState.clear()
+  claimCircuit.accounts.clear()
+  claimCircuit.retryAt = 0
+}
 
 // grantBillsToday are the income bills granted today (isCheckinGrantBill),
 // read as the usage read reads them (allBills: the income filter first, so
@@ -1911,11 +1958,35 @@ function serializeDailyClaim(run) {
   return pending
 }
 
-async function runDailyClaim(a, runner) {
+async function runDailyClaim(a, runner, { forceSerial = false } = {}) {
   const key = checkInAccount(a)
   if (claimInFlight.has(key)) return claimInFlight.get(key)
-  const run = () => runner({ access: a.access, refresh: a.refresh || "" })
-  const pending = (runner === claimDailyPoints ? serializeDailyClaim(run) : Promise.resolve().then(run))
+  const run = async () => {
+    const blocked = claimRetryBlock(key)
+    if (blocked) return { outcome: "backoff", ...blocked }
+    try {
+      const result = await runner({ access: a.access, refresh: a.refresh || "" })
+      if (result?.outcome === "claimed") clearClaimRetry(key, { captchaSolved: true })
+      else if (result?.outcome === "done" || result?.outcome === "inactive") clearClaimRetry(key)
+      else if (result?.outcome === "captcha" && result?.manualAction === "terms") clearClaimRetry(key)
+      else if (result?.outcome === "captcha") {
+        return { ...result, retryAt: scheduleClaimRetry(key, { captchaRejected: true }) }
+      } else {
+        throw new Error(result?.error || result?.message || "自动领取未返回有效结果")
+      }
+      return result
+    } catch (error) {
+      if (error?.status === 401 || error?.signIn === "expired") throw error
+      const reason = String(error?.message ?? error ?? "")
+      const captchaRejected = Number(error?.code) === 1000201 || /验证失败，请重新验证|阿里云验证码未接受滑块验证|captcha_invalid/i.test(reason)
+      const retryAt = scheduleClaimRetry(key, { captchaRejected })
+      if (error && (typeof error === "object" || typeof error === "function")) {
+        try { error.claimRetryAt = retryAt } catch {}
+      }
+      throw error
+    }
+  }
+  const pending = (runner === claimDailyPoints || forceSerial ? serializeDailyClaim(run) : Promise.resolve().then(run))
     .finally(() => claimInFlight.delete(key))
   claimInFlight.set(key, pending)
   return pending
@@ -1936,15 +2007,18 @@ async function runDailyClaim(a, runner) {
 //   - bills that can't be read after the call: failed, tried again later.
 // A before-read that fails leaves only claimed from done untold: a grant
 // today then reads done, never claimed.
-async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) {
+async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false } = {}) {
   const token = a.access
   const today = beijingTodayKey()
+  const claimAccount = checkInAccount(a)
 
   // Snapshot today's grant bills before triggering setting_info so a second
   // check-in on the same day reports "done" rather than "claimed" again.
   let beforeKeys = null
+  let beforeGrants = null
   try {
-    beforeKeys = new Set((await grantBillsToday(token, today)).map(billKey))
+    beforeGrants = await grantBillsToday(token, today)
+    beforeKeys = new Set(beforeGrants.map(billKey))
   } catch {}
 
   let settingInfoWaf = false
@@ -1990,6 +2064,16 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
     if (onboarding.persistenceError) details.push("首登结算暂未写入磁盘，已保留本次结果并将在下次重试保存")
     return details.join("；")
   }
+  const dailyClaimFailure = (reason, { captchaRejected = false, retryAt } = {}) => {
+    const nextRetryAt = retryAt ?? scheduleClaimRetry(claimAccount, { captchaRejected })
+    const failureMessage = `自动领取每日积分失败：${reason}；${DAILY_CLAIM_HINT}`
+    return {
+      outcome: "failed",
+      ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
+      message: [onboardingRewardText(), failureMessage].filter(Boolean).join("；"),
+      until: new Date(nextRetryAt).toISOString(),
+    }
+  }
   const desktopSettled = onboarding.results.some((result) => result.key === "desktop_login_grant" && result.persisted)
     || onboardingLedger.read(a).desktop_login_grant > 1
   if (a?.source === "desktop" && onboarding.results.some((result) => result.key === "desktop_login_grant" && result.settled)) {
@@ -2001,9 +2085,23 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
     if (current) await save({ ...current, onboardingSettled: true }).catch(() => {})
   }
 
-  if ((claim === "claimable" || settingInfoWaf) && process.env.RACCOON_AUTO_CLAIM !== "0") {
+  const dailyGrantAlreadyToday = beforeGrants?.some((item) => String(item?.biz_type ?? "") === "daily_grant") === true
+  if (dailyGrantAlreadyToday) {
+    setClaimWait(usageAccount(a), "")
+    clearClaimRetry(claimAccount)
+  }
+
+  if (!dailyGrantAlreadyToday && (claim === "claimable" || settingInfoWaf) && process.env.RACCOON_AUTO_CLAIM !== "0") {
     try {
-      const result = await runDailyClaim(a, claimRunner)
+      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner })
+      if (result?.outcome === "backoff") {
+        return dailyClaimFailure(
+          result.kind === "circuit"
+            ? "多个账号连续未通过验证码，自动签到已全局暂停，本次未启动浏览器"
+            : "该账号仍在自动签到退避期，本次未启动浏览器",
+          { retryAt: result.retryAt },
+        )
+      }
       if (result?.outcome === "claimed") {
         setClaimWait(usageAccount(a), "")
         const dailyPoints = Number(result.grantedPoints)
@@ -2032,36 +2130,21 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
       if (result?.outcome === "inactive") {
         claim = ""
         setClaimWait(usageAccount(a), "")
-      } else if (result?.outcome === "captcha") {
-        const failureMessage = `自动领取每日积分失败：${result.message || "未知验证码结果"}；${DAILY_CLAIM_HINT}${onboarding.failures ? `；${onboardingRewardText()}` : ""}`
-        if (onboardingPts > 0 || grantedTasks.length) {
-          return {
-            outcome: "failed",
-            ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
-            message: `${[onboardingRewardText(), failureMessage].filter(Boolean).join("；")}`,
-            until: new Date(Date.now() + CLAIM_RETRY_MS).toISOString(),
-          }
+      } else if (result?.outcome === "captcha" && result?.manualAction === "terms") {
+        return {
+          outcome: "captcha",
+          ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
+          message: [onboardingRewardText(), result.message, DAILY_CLAIM_HINT].filter(Boolean).join("；"),
         }
-        return { outcome: "failed", message: failureMessage, until: new Date(Date.now() + CLAIM_RETRY_MS).toISOString() }
+      } else if (result?.outcome === "captcha") {
+        return dailyClaimFailure(result.message || "未知验证码结果", { retryAt: result.retryAt })
       } else if (result?.outcome !== "inactive") {
         throw new Error(result?.error || result?.message || "自动领取未返回有效结果")
       }
     } catch (e) {
       if (e?.status === 401 || e?.signIn === "expired") throw e
-      const failureMessage = `自动领取每日积分失败：${maskSaid(e?.message ?? String(e), token)}；${DAILY_CLAIM_HINT}`
-      if (onboardingPts > 0 || grantedTasks.length) {
-        return {
-          outcome: "failed",
-          ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
-          message: `${[onboardingRewardText(), failureMessage].filter(Boolean).join("；")}`,
-          until: new Date(Date.now() + CLAIM_RETRY_MS).toISOString(),
-        }
-      }
-      return {
-        outcome: "failed",
-        message: `${failureMessage}${onboardingNotice() ? `；${onboardingNotice()}` : ""}`,
-        until: new Date(Date.now() + CLAIM_RETRY_MS).toISOString(),
-      }
+      const reason = maskSaid(e?.message ?? String(e), token)
+      return dailyClaimFailure(reason, { retryAt: e?.claimRetryAt ?? claimRetryBlock(claimAccount)?.retryAt })
     }
   }
 
@@ -2074,8 +2157,11 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
     if (onboardingPts > 0 || grantedTasks.length) {
       return {
         ...(onboardingPts > 0 ? { outcome: "claimed", credit: onboardingPts } : { outcome: "done" }),
-        message: `${onboardingRewardText()}` + (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : ""),
+        message: `${onboardingRewardText()}` + (claim === "claimable" && !dailyGrantAlreadyToday ? `；${DAILY_CLAIM_HINT}` : ""),
       }
+    }
+    if (dailyGrantAlreadyToday) {
+      return { outcome: "done", message: `今日已签到${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
     }
     if (claim === "claimable") return { outcome: "captcha", message: `${DAILY_CLAIM_HINT}${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
     if (claim === "claimed") return { outcome: "done", message: `今日每日积分已领取${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
@@ -2113,6 +2199,12 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
     if (!names.includes(result.label)) names.push(result.label)
   }
 
+  const dailyGrantToday = after.some((item) => String(item?.biz_type ?? "") === "daily_grant")
+  if (dailyGrantToday) {
+    setClaimWait(usageAccount(a), "")
+    clearClaimRetry(claimAccount)
+  }
+
   const totalCredit = newlyGranted
   const reconciliationNotice = rewards.ambiguous ? "；首登响应与新增账单缺少平台关联，金额为下限估算，未重复相加" : ""
   const reconciliationFailure = (onboarding.failures ? `；${onboarding.failures} 项首登奖励领取失败，下次签到自动重试` : "") +
@@ -2123,12 +2215,12 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints) 
       // the onboarding grant came, and the day's credits still wait
       message: `${names.join(" + ") || "首登奖励"}${totalCredit > 0 ? ` +${formatPoints(totalCredit)}` : "已发放，到账金额以积分账单为准"}` +
         reconciliationFailure + reconciliationNotice +
-        (claim === "claimable" ? `；${DAILY_CLAIM_HINT}` : ""),
+        (claim === "claimable" && !dailyGrantToday ? `；${DAILY_CLAIM_HINT}` : ""),
     }
   }
-  if (claim === "claimable") return { outcome: "captcha", message: `${DAILY_CLAIM_HINT}${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
+  if (claim === "claimable" && !dailyGrantToday) return { outcome: "captcha", message: `${DAILY_CLAIM_HINT}${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
   if (claim === "claimed") return { outcome: "done", message: `今日每日积分已领取${onboardingNotice() ? `；${onboardingNotice()}` : ""}` }
-  if (after.some((item) => String(item?.biz_type ?? "") === "daily_grant")) {
+  if (dailyGrantToday) {
     return {
       outcome: "done",
       message: `今日已签到${onboardingNotice() ? `；${onboardingNotice()}` : ""}`,
@@ -2746,11 +2838,15 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         if (checkInInFlight.has(key)) return checkInInFlight.get(key)
         const pending = (async () => {
             try {
-              return await performCheckIn(a, getAuth, saveAuth, claimRunner)
+              return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
+                serializeClaimRunner: options?.serializeClaimRunner === true,
+              })
             } catch (e) {
               if (e?.signIn === "expired" && canRefresh(a)) {
                 ;({ a } = await currentAuth(client, a, true, { getAuth }))
-                return await performCheckIn(a, getAuth, saveAuth, claimRunner)
+                return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
+                  serializeClaimRunner: options?.serializeClaimRunner === true,
+                })
               }
               throw e
             }
@@ -2828,6 +2924,13 @@ export const _internal = {
   checkInInFlight,
   runDailyClaim,
   serializeDailyClaim,
+  claimRetryDelayMs,
+  claimRetryBlock,
+  scheduleClaimRetry,
+  clearClaimRetry,
+  resetClaimRetries,
+  claimRetryState,
+  claimCircuit,
   checkInAccount,
   sameStableAccount,
 }

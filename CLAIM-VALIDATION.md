@@ -1,20 +1,26 @@
 # 每日领取验证边界
 
-验证时间：2026-12-14（Asia/Taipei）。
+验证时间：2026-12-15（Asia/Taipei）。
 
 ## 已验证
 
-- `npx.cmd --yes bun@1.3.5 test packages/raccoon`：206 个测试、938 个断言全部通过。
-- `node packages/raccoon/claim-worker.browser.smoke.mjs`：9 个隔离浏览器场景通过。覆盖 WAF 下继续领取、静默成功、滑块成功、过期重试、连续过期、SDK 初始化失败、关闭、断网、请求中止。
-- `npx.cmd --yes bun@1.3.5 test packages/raccoon/claim-worker.test.mjs`：11 个单元测试通过。覆盖普通浏览器 UA、旧响应与旧网络错误隔离、监听器释放、已领取、错误码和附加条款暂停。
+- `npx.cmd --yes bun@1.3.5 test`：257 个测试、1190 个断言全部通过。
+- `node claim-worker.browser.smoke.mjs`：9 个隔离浏览器场景通过。覆盖 WAF 下继续领取、静默成功、滑块成功、过期重试、连续过期、SDK 初始化失败、关闭、断网、请求中止。
+- `node points-page.browser.smoke.mjs`：2 个隔离趋势图场景通过。
+- `npx.cmd --yes bun@1.3.5 test claim-worker.test.mjs`：13 个单元测试通过。覆盖普通浏览器 UA、旧响应与旧网络错误隔离、监听器释放、已领取、错误码、初始化等待、诊断 attempts 保留和附加条款暂停。
 - `ClaimAttemptQueue` 按 Playwright 请求对象关联尝试；`dispose()` 移除三个页面事件监听器。滑块每次尝试前同步 SDK 回调序号。
 - 滑块终点使用已实测网页的 `track.right + 8`，不以手柄理论最右位置代替。
+- 验证码初始化后等待 2000–2499ms 再点击；外层失败诊断不再用空数组覆盖内层滑块 attempts。
+- 今日已有 `daily_grant` 时，即使 `setting_info` 被 WAF 拒绝也不启动浏览器，双端首登奖励仍独立结算。
+- 自动失败按账号退避 30 分钟、1 小时、2 小时、4 小时并封顶；连续三个不同账号验证码拒绝后全局暂停 30 分钟。并发生产路径测试确认第四个账号不会启动浏览器。
+- 附加条款返回人工处理状态且不设置 `until`；普通网络错误不会触发验证码全局熔断，验证码成功会清除连续失败记录。
 - 测试只连接 `127.0.0.1`；mock SDK 不是线上风控验收。
 - `kupa-raccoon-plugin@0.2.5` 已启用，原 51 个账号仍在，汇总及各账号积分进度条正常显示，单账号卡片显示实际积分消耗。
 - Magpie 宿主定时器已把主账号从升级前的失败状态推进为 `done`，证明宿主后台签到入口闭环；不依赖前台点击。
 - 已安装插件已对真实账号返回 `claimed`：包括每日积分 `+300`、手机端首登 `+3000`，以及二者合计 `+3300`。每日积分已领取的账号返回 `done`，没有虚构新增金额。
 - 线上失败诊断确认：无头 Edge 默认 UA 含 `HeadlessChrome/159`，该账号的滑块领取被 `1000201` 拒绝；仅将 UA 标识改为同版本普通 `Chrome/159` 后，同一失败账号真实领取每日 `+300`。其他多个先前失败账号随后也领取成功。
 - 每日领取失败但首登奖励成功时，返回值已改为可重试的 `failed`（保留首登积分与失败原因），不再用 `claimed` 让宿主当天停止重试。
+- 2026-12-15 的批量失败诊断为 48 failed / 2 done / 1 claimed；其中 45 个为上游 `1000201`，不是账号密码失效。本轮已停止密集重试并补齐状态机，但这些离线修复不等于所有失败账号已恢复领取。
 
 ## 公开 SDK 核对
 
@@ -37,6 +43,7 @@ SHA-256：`714CE0B879F011007920BDEAF0B0469133E11201574D96A08C7F0EA57A145422`。
 - 所有账号、所有风险等级下的首次无感验证与滑块 DOM 重绘、回调时序。
 - 真实 claim token 过期后的第二次 `prepare`；目前由隔离浏览器场景覆盖。
 - 附加条款、长期断网、连续 SDK 失败等少见线上分支；插件会保留失败与手动入口，不伪造成功。
+- `0.2.12` 的初始化等待、按账号退避和全局熔断尚未用真实批量账号验收；旧版本的真实 `+300` 成功记录不能替代本版线上验证。本轮不再对 51 个账号批量发起验证码。
 
 ## 可复现实跑
 
@@ -47,7 +54,7 @@ $env:RACCOON_ACCESS_TOKEN = '<current-access-token>'
 $env:RACCOON_REFRESH_TOKEN = '<optional-refresh-token>'
 $env:RACCOON_PLAYWRIGHT_MODULE = 'playwright-core'
 $env:RACCOON_BROWSER_CHANNEL = 'msedge'
-node packages/raccoon/claim-worker.mjs
+node claim-worker.mjs
 ```
 
 验收至少保留脱敏后的 `prepare`/`daily-claim` 状态码、业务码、领取前后余额；不要保存 access token、refresh token、完整 `captcha_param`、手机号或 Cookie。
