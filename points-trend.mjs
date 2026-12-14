@@ -112,25 +112,44 @@ export function aggregateBalanceHistory(history, { now = Date.now(), account = "
       .sort((left, right) => left.at - right.at)
     if (points.length) series.push({ account: key.slice(key.indexOf("|") + 1), points })
   }
-  const times = [...new Set(series.flatMap((series) => series.points.map((point) => point.at)))].sort((a, b) => a - b)
+  if (!series.length) return { accounts: 0, accountNames: [], points: [] }
+  const first = Math.max(...series.map((series) => series.points[0].at))
+  const times = [...new Set(series.flatMap((series) => series.points.map((point) => point.at).filter((at) => at >= first)))].sort((a, b) => a - b)
   const points = times.map((at) => ({
     at,
-    amount: series.reduce((total, series) => total + (series.points.filter((point) => point.at <= at).at(-1)?.amount ?? 0), 0),
+    amount: series.reduce((total, series) => total + series.points.filter((point) => point.at <= at).at(-1).amount, 0),
   }))
   return { accounts: series.length, accountNames: series.map((series) => series.account), ...balanceTrend(points, now) }
 }
 
-export function createBalanceTrendReader(file) {
-  let cached = { mtimeMs: -1, history: {} }
+export function createBalanceTrendReader(file, { hostFile = "" } = {}) {
+  let cached = { mtimeMs: -1, hostMtimeMs: -1, history: {} }
   return ({ account = "", now = Date.now() } = {}) => {
     try {
       const mtimeMs = statSync(file).mtimeMs
-      if (mtimeMs !== cached.mtimeMs) {
+      let hostMtimeMs = -1
+      try { hostMtimeMs = hostFile ? statSync(hostFile).mtimeMs : -1 } catch {}
+      if (mtimeMs !== cached.mtimeMs || hostMtimeMs !== cached.hostMtimeMs) {
         const history = JSON.parse(readFileSync(file, "utf8"))
-        cached = { mtimeMs, history: history && typeof history === "object" && !Array.isArray(history) ? history : {} }
+        let host = {}
+        try {
+          const parsed = hostFile ? JSON.parse(readFileSync(hostFile, "utf8")) : {}
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) host = parsed
+        } catch {}
+        const merged = {}
+        for (const source of [host, history && typeof history === "object" && !Array.isArray(history) ? history : {}]) {
+          for (const [key, rows] of Object.entries(source)) {
+            if (!key.toLowerCase().startsWith("raccoon|") || !Array.isArray(rows)) continue
+            const canonical = Object.keys(merged).find((existing) => existing.toLowerCase() === key.toLowerCase()) ?? key
+            const existing = Array.isArray(merged[canonical]) ? merged[canonical] : []
+            const unique = new Map([...existing, ...rows].map((point) => [`${pointTime(point?.at)}:${Number(point?.amount)}`, point]))
+            merged[canonical] = [...unique.values()].sort((left, right) => pointTime(left?.at) - pointTime(right?.at))
+          }
+        }
+        cached = { mtimeMs, hostMtimeMs, history: merged }
       }
     } catch {
-      cached = { mtimeMs: -1, history: {} }
+      cached = { mtimeMs: -1, hostMtimeMs: -1, history: {} }
     }
     return aggregateBalanceHistory(cached.history, { account, now })
   }

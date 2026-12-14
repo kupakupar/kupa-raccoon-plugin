@@ -1360,6 +1360,7 @@ function beijingTodayKey(nowMs = Date.now()) {
 // daily grants). A read cut off there is marked full, as v1's one page was.
 const BILLS_V2_LIMIT = 100
 const BILLS_V2_PAGES = 5
+const BILL_CREDIT_PAGE_LIMIT = 20
 
 // incomeBillsV2 is the account's income bills from /points/v2/bills, the
 // endpoint the vendor's desktop client reads them from: paging.limit, type
@@ -1375,7 +1376,7 @@ async function readBillsV2(token, type, maxPages = BILLS_V2_PAGES) {
   const cursors = new Set()
   let cursor = ""
   for (let page = 0; page < maxPages; page++) {
-    const q = new URLSearchParams({ type, "paging.limit": String(BILLS_V2_LIMIT) })
+    const q = new URLSearchParams({ type, "paging.limit": String(maxPages === 1 && type === "all" ? BILL_CREDIT_PAGE_LIMIT : BILLS_V2_LIMIT) })
     if (cursor) q.set("cursor", cursor)
     const d = await apiGetJson(`/api/web/points/v2/bills?${q}`, token)
     if (!Array.isArray(d?.items)) throw new Error("v2 积分账单没有 items")
@@ -2524,11 +2525,12 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   const usageFailures = new Map()
   const usageInFlight = new Map()
   const pointsHistory = () => join(dirname(topBalanceFile()), "raccoon-points-history.json")
+  const hostPointsHistory = () => join(dirname(topBalanceFile()), "balance-history.json")
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history }).catch(() => {})
-    writePointsPanelSnapshot(history)
+    void startPointsPage({ port, file: history, hostFile: hostPointsHistory() }).catch(() => {})
+    writePointsPanelSnapshot(history, undefined, hostPointsHistory())
   }
   const billCredits = new BillCreditMatcher(async (credential) => await readBillsV2(credential.access, "all", 1), {
     timeoutMs: billCreditTimeoutMs(),
@@ -2551,7 +2553,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         if (magpie && !result.stale) {
           const amount = Number.parseFloat(String(result.balance ?? "").replace(/,/g, ""))
           if (Number.isFinite(amount)) recordBalancePoint(pointsHistory(), usageAccount(a), amount)
-          writePointsPanelSnapshot(pointsHistory())
+          writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory())
         }
         return result
       })

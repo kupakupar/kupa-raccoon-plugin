@@ -12,8 +12,8 @@ const pageHeaders = {
   "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors * wails:; base-uri 'none'; form-action 'none'",
 }
 
-export async function startPointsPage({ port, file, host = "127.0.0.1" } = {}) {
-  const read = createBalanceTrendReader(file)
+export async function startPointsPage({ port, file, hostFile = "", host = "127.0.0.1" } = {}) {
+  const read = createBalanceTrendReader(file, { hostFile })
   const server = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1")
     const origin = request.headers.origin
@@ -46,9 +46,9 @@ export async function startPointsPage({ port, file, host = "127.0.0.1" } = {}) {
   return server
 }
 
-export function writePointsPanelSnapshot(historyFile, output = fileURLToPath(new URL("./ui/trend.js", import.meta.url))) {
+export function writePointsPanelSnapshot(historyFile, output = fileURLToPath(new URL("./ui/trend.js", import.meta.url)), hostFile = "") {
   try {
-    const trend = createBalanceTrendReader(historyFile)()
+    const trend = createBalanceTrendReader(historyFile, { hostFile })()
     mkdirSync(dirname(output), { recursive: true })
     const temporary = join(dirname(output), `.trend-${process.pid}.js.tmp`)
     writeFileSync(temporary, `globalThis.__raccoonTrend=${JSON.stringify(trend).replace(/</g, "\\u003c")};\n`)

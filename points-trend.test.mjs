@@ -34,6 +34,32 @@ test("aggregate history carries each account forward and selects one exactly", (
   expect(aggregateBalanceHistory(history, { now }).accountNames).toEqual(["a", "b"])
 })
 
+test("aggregate history does not invent growth while accounts are initialized", () => {
+  const now = Date.parse("2026-12-14T00:00:00Z")
+  const history = {
+    "raccoon|a": [{ at: at(now, -2), amount: 100 }, { at: at(now, 0), amount: 80 }],
+    "raccoon|b": [{ at: at(now, -1), amount: 50 }, { at: at(now, 0), amount: 40 }],
+  }
+  expect(aggregateBalanceHistory(history, { now }).points).toEqual([
+    { at: now - DAY, amount: 150 },
+    { at: now, amount: 120 },
+  ])
+})
+
+test("trend reader merges the host's existing balance history", () => {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-host-"))
+  try {
+    const file = join(dir, "raccoon-points-history.json")
+    const hostFile = join(dir, "balance-history.json")
+    const now = Date.now()
+    writeFileSync(file, JSON.stringify({ "raccoon|a": [{ at: at(now, 0), amount: 80 }] }))
+    writeFileSync(hostFile, JSON.stringify({ "raccoon|A": [{ at: at(now, -2), amount: 100 }, { at: at(now, -1), amount: 90 }] }))
+    const result = createBalanceTrendReader(file, { hostFile })({ now })
+    expect(result.points.map((point) => point.amount)).toEqual([100, 90, 80])
+    expect(result.perDay).toBe(10)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
 test("trend reader exposes only local balance points, not credentials", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-"))
   try {
