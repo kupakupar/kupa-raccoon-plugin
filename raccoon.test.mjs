@@ -52,6 +52,29 @@ afterEach(() => {
   _internal.desktopOnboardingSettled.clear()
 })
 
+test("claim diagnostics retain only bounded non-credential metadata", () => {
+  const secret = `synthetic-${"x".repeat(80)}`
+  for (let attempt = 0; attempt < 205; attempt++) {
+    _internal.recordClaimDiagnostic({
+      stage: "claim-response",
+      manual: true,
+      attempt,
+      status: 200,
+      code: 1000201,
+      detail: `https://fixture.invalid/path?token=${secret} 13800138000 ${secret}`,
+    })
+  }
+  const file = _internal.claimDiagnosticFile()
+  const raw = readFileSync(file, "utf8")
+  const rows = JSON.parse(raw)
+  expect(rows).toHaveLength(200)
+  expect(rows[0].attempt).toBe(5)
+  expect(rows.at(-1)).toMatchObject({ stage: "claim-response", manual: true, attempt: 204, status: 200, code: "1000201" })
+  expect(raw).not.toContain(secret)
+  expect(raw).not.toContain("13800138000")
+  expect(raw).not.toContain("fixture.invalid/path")
+})
+
 function startServer(routes) {
   server = Bun.serve({
     port: 0,

@@ -49,8 +49,10 @@ async function runScenario(name, scenario) {
     if (url.pathname === "/api/web/points/v2/daily-claim/prepare") {
       const number = prepares.length + 1
       prepares.push(number)
-      response.writeHead(200, { "content-type": "application/json" })
-      response.end(JSON.stringify({ code: 0, data: {
+      const outcome = await scenario.prepare?.({ number, request, response })
+      if (outcome === "handled") return
+      response.writeHead(outcome?.status || 200, { "content-type": "application/json" })
+      response.end(JSON.stringify(outcome?.payload || { code: 0, data: {
         claim_token: `synthetic-claim-${number}`,
         scene_id: "synthetic-scene",
       } }))
@@ -279,12 +281,12 @@ const scenarios = {
     async during(context) { await clickManualRetry(context, 2) },
     async assert({ result, claims, prepares, browsers, launchOptions }) {
       assert.equal(result.outcome, "claimed")
-      assert.equal(prepares.length, 3)
+      assert.equal(prepares.length, 2)
       assert.equal(claims.length, 3)
       assert.equal(browsers.length, 2)
       assert.equal(launchOptions.length, 2)
       assert.equal(launchOptions[1].headless, false)
-      assert.notEqual(claims[1].claim_token, claims[2].claim_token)
+      assert.equal(claims[1].claim_token, claims[2].claim_token)
     },
   },
   "manual-only-retry": {
@@ -296,12 +298,12 @@ const scenarios = {
     async during(context) { await clickManualRetry(context, 1) },
     async assert({ result, claims, prepares, browsers, launchOptions }) {
       assert.equal(result.outcome, "claimed")
-      assert.equal(prepares.length, 2)
+      assert.equal(prepares.length, 1)
       assert.equal(claims.length, 2)
       assert.equal(browsers.length, 1)
       assert.equal(launchOptions.length, 1)
       assert.equal(launchOptions[0].headless, false)
-      assert.notEqual(claims[0].claim_token, claims[1].claim_token)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
     },
   },
   "manual-only-expired-limit": {
@@ -310,7 +312,7 @@ const scenarios = {
     claim() { return { payload: { code: 1000207, message: "claim token expired" } } },
     rejected({ error, claims, prepares, launchOptions }) {
       assert.equal(error.code, 1000207)
-      assert.equal(error.captchaRejected, true)
+      assert.equal(error.captchaRejected, undefined)
       assert.equal(prepares.length, 2)
       assert.equal(claims.length, 2)
       assert.equal(launchOptions.length, 1)
@@ -334,11 +336,43 @@ const scenarios = {
     claim({ number }) {
       return { payload: number === 1 ? captchaRejected : claimed }
     },
-    rejected({ error, claims, prepares, launchOptions }) {
-      assert.equal(error.code, "CAPTCHA_CLOSED")
-      assert.equal(error.captchaRejected, true)
+    async during(context) { await clickManualRetry(context, 2) },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
       assert.equal(prepares.length, 2)
-      assert.equal(claims.length, 1)
+      assert.equal(claims.length, 2)
+      assert.equal(launchOptions.length, 2)
+    },
+  },
+  "manual-sdk-retry": {
+    sdk: { mode: "silent", manualErrorOnce: true },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async during(context) { await clickManualRetry(context, 2) },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 3)
+      assert.equal(claims.length, 2)
+      assert.equal(launchOptions.length, 2)
+    },
+  },
+  "manual-prepare-retry": {
+    sdk: { mode: "silent", manualErrorOnce: true },
+    prepare({ number }) {
+      if (number === 3) return { status: 500, payload: { code: 1000202, message: "fixture prepare failure" } }
+    },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async during(context) {
+      await clickManualRetry(context, 2)
+      await clickManualRetry(context, 2)
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 4)
+      assert.equal(claims.length, 2)
       assert.equal(launchOptions.length, 2)
     },
   },
@@ -350,7 +384,7 @@ const scenarios = {
     },
     rejected({ error, claims, prepares, launchOptions }) {
       assert.equal(error.code, "CAPTCHA_NO_RESPONSE")
-      assert.equal(error.captchaRejected, true)
+      assert.equal(error.captchaRejected, undefined)
       assert.equal(prepares.length, 2)
       assert.equal(claims.length, 1)
       assert.equal(launchOptions.length, 2)

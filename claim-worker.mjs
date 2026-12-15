@@ -5,6 +5,7 @@ import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
 const EXPIRED_CLAIM_CODES = new Set([1000203, 1000207])
+const MANUAL_REUSE_CODES = new Set(["CAPTCHA_CLIENT_REJECTED", "CAPTCHA_CLOSED"])
 const SDK_STATE_SCRIPT = `(() => {
   const value = window.__raccoonCaptchaState || {}
   return {
@@ -93,6 +94,18 @@ export function markCaptchaRejected(error) {
   wrapped.captchaRejected = true
   wrapped.cause = error
   return wrapped
+}
+
+function reportDiagnostic(callback, stage, details = {}) {
+  if (typeof callback !== "function") return
+  try {
+    const event = { stage }
+    for (const key of ["manual", "attempt", "status", "code", "bizCode", "outcome", "reuseCaptcha", "refreshClaim"]) {
+      if (details[key] !== undefined) event[key] = details[key]
+    }
+    if (details.error) event.detail = String(details.error?.message || details.error || "").slice(0, 300)
+    callback(event)
+  } catch {}
 }
 
 function isDailyClaimResponse(response) {
@@ -435,8 +448,8 @@ async function initializeCaptcha(page, access, claimToken) {
           const payload = await response.json().catch(() => ({}))
           const code = Number(payload?.code)
           return {
-            captchaResult: code === 0 || code === 1000204 || code === 1000206,
-            bizResult: code === 0 || code === 1000204,
+            captchaResult: code === 0 || code === 1000206,
+            bizResult: code === 0,
           }
         } catch (error) {
           state.requestError = String(error?.message || error || "request failed").slice(0, 200)
@@ -479,10 +492,19 @@ export async function runPreparedClaim(page, access, prepared, {
   createAttemptQueue = (value) => new ClaimAttemptQueue(value),
   manual = false,
   manualTimeoutMs = 10 * 60_000,
+  reuseCaptcha = false,
+  attempt = 1,
+  onDiagnostic,
 } = {}) {
   const events = createAttemptQueue(page)
   try {
-    await initialize(page, access, prepared.claim_token)
+    let initializationError
+    try {
+      if (!reuseCaptcha) await initialize(page, access, prepared.claim_token)
+      else reportDiagnostic(onDiagnostic, "captcha-reused", { manual, attempt })
+    } catch (error) {
+      initializationError = error
+    }
     if (manual) {
       await page.evaluate(() => {
         document.title = "小浣熊手动安全验证"
@@ -492,13 +514,14 @@ export async function runPreparedClaim(page, access, prepared, {
           button.style.top = "76px"
           button.style.padding = "10px 16px"
         }
-        if (!document.getElementById("raccoon-manual-claim-notice")) {
-          const notice = document.createElement("div")
+        let notice = document.getElementById("raccoon-manual-claim-notice")
+        if (!notice) {
+          notice = document.createElement("div")
           notice.id = "raccoon-manual-claim-notice"
-          notice.textContent = "请手动完成安全验证；成功后此窗口会自动关闭。"
           notice.style.cssText = "position:fixed;left:12px;right:12px;top:12px;z-index:10001;padding:12px 14px;background:#172033;color:#fff;border-radius:8px;font:14px/1.5 sans-serif;box-shadow:0 4px 18px #0004"
           document.body.append(notice)
         }
+        notice.textContent = "请手动完成安全验证；成功后此窗口会自动关闭。"
         let retry = document.getElementById("raccoon-manual-retry-button")
         if (!retry) {
           retry = document.createElement("button")
@@ -511,7 +534,8 @@ export async function runPreparedClaim(page, access, prepared, {
         retry.hidden = true
       })
     }
-    await wait(2_000 + Math.floor(random() * 500))
+    if (initializationError) throw initializationError
+    if (!reuseCaptcha) await wait(2_000 + Math.floor(random() * 500))
     await events.beginAttempt()
     await page.locator("#raccoon-protocol-captcha-button").click()
     const timeout = manual ? Math.min(30 * 60_000, Math.max(1, Number(manualTimeoutMs) || 10 * 60_000)) : 25_000
@@ -522,21 +546,40 @@ export async function runPreparedClaim(page, access, prepared, {
         ...(manual ? {} : { slider: page.locator("#aliyunCaptcha-sliding-slider") }),
       })
     } catch (error) {
-      if (manual && error?.code === "CAPTCHA_CLIENT_REJECTED") {
-        return { outcome: "captcha", manualRetry: true, code: error.code, message: "本次验证未通过，请重试" }
+      reportDiagnostic(onDiagnostic, "captcha-error", { manual, attempt, code: error?.code, error })
+      if (manual && MANUAL_REUSE_CODES.has(error?.code)) {
+        return {
+          outcome: "captcha",
+          manualRetry: true,
+          reuseCaptcha: true,
+          code: error.code,
+          message: error.message || "本次验证未通过，请重试",
+        }
+      }
+      if (manual && ["CAPTCHA_SDK_ERROR", "CAPTCHA_REQUEST_ERROR"].includes(error?.code)) {
+        return { outcome: "captcha", manualRetry: true, code: error.code, message: error.message }
       }
       throw error
     }
     if (first.kind === "response") {
+      const code = Number(first.payload?.code)
+      reportDiagnostic(onDiagnostic, "claim-response", { manual, attempt, status: first.status, code })
       if (Number(first.payload?.code) === 0 || Number(first.payload?.code) === 1000204) {
         const result = resultFromClaim(first.payload, first.status)
         await events.settleBusinessCallback()
         return result
       }
-      if (manual && Number(first.payload?.code) === 1000201) {
+      if (manual && !EXPIRED_CLAIM_CODES.has(code)) {
         const error = publicError(first.payload, `HTTP ${first.status}`, first.status)
         await events.settleBusinessCallback()
-        return { outcome: "captcha", manualRetry: true, code: error.code, message: error.message }
+        return {
+          outcome: "captcha",
+          manualRetry: true,
+          reuseCaptcha: code === 1000201,
+          refreshClaim: code === 1000202 || code === 1000206,
+          code: error.code,
+          message: error.message,
+        }
       }
       if (!manual && Number(first.payload?.code) === 1000201) {
         const sliderVisible = await page.locator("#aliyunCaptcha-sliding-slider").isVisible().catch(() => false)
@@ -552,16 +595,19 @@ export async function runPreparedClaim(page, access, prepared, {
   }
 }
 
-async function waitForManualRetry(page, timeoutMs) {
-  const previous = await page.evaluate(() => {
-    try { window.__raccoonCaptchaInstance?.destroyCaptcha?.() } catch {}
+async function waitForManualRetry(page, timeoutMs, { preserveCaptcha = false, message = "", code } = {}) {
+  const previous = await page.evaluate(async ({ preserveCaptcha, message, code }) => {
+    try { await window.__raccoonCaptchaInstance?.hide?.() } catch {}
+    if (!preserveCaptcha) {
+      try { window.__raccoonCaptchaInstance?.destroyCaptcha?.() } catch {}
+    }
     document.querySelectorAll("#aliyunCaptcha-window-popup, #aliyunCaptcha-mask").forEach((element) => element.remove())
     const notice = document.getElementById("raccoon-manual-claim-notice")
-    if (notice) notice.textContent = "本次验证未通过。点击「重试验证」会重新打开滑块；成功后窗口自动关闭。"
+    if (notice) notice.textContent = `${message || "本次验证未通过"}${code ? `（${code}）` : ""}。点击「重试验证」继续；成功后窗口自动关闭。`
     const retry = document.getElementById("raccoon-manual-retry-button")
     if (retry) { retry.hidden = false; retry.disabled = false }
     return window.__raccoonManualRetrySeq || 0
-  })
+  }, { preserveCaptcha, message: String(message || "").slice(0, 240), code: String(code || "").slice(0, 60) })
   try {
     await page.waitForFunction((seen) => (window.__raccoonManualRetrySeq || 0) > seen, previous, { timeout: timeoutMs })
   } catch (error) {
@@ -577,24 +623,58 @@ async function waitForManualRetry(page, timeoutMs) {
   }
 }
 
-async function runManualClaim(page, access, prepared, manualTimeoutMs) {
+async function runManualClaim(page, access, prepared, manualTimeoutMs, onDiagnostic) {
   const timeout = Math.min(30 * 60_000, Math.max(1, Number(manualTimeoutMs) || 10 * 60_000))
   const deadline = Date.now() + timeout
   const remaining = () => Math.max(1, deadline - Date.now())
   let expiredRetries = 0
+  let reuseCaptcha = false
+  let needsPrepare = false
+  let attempt = 0
   while (true) {
+    attempt += 1
     try {
-      const result = await runPreparedClaim(page, access, prepared, { manual: true, manualTimeoutMs: remaining() })
+      if (needsPrepare) {
+        prepared = await prepareClaim(page, access)
+        if (prepared.outcome === "done") return prepared
+        needsPrepare = false
+      }
+      const result = await runPreparedClaim(page, access, prepared, {
+        manual: true,
+        manualTimeoutMs: remaining(),
+        reuseCaptcha,
+        attempt,
+        onDiagnostic,
+      })
       if (!result?.manualRetry) return result
       expiredRetries = 0
-      await waitForManualRetry(page, remaining())
-      prepared = await prepareClaim(page, access)
-      if (prepared.outcome === "done") return prepared
+      reportDiagnostic(onDiagnostic, "manual-retry", {
+        manual: true,
+        attempt,
+        code: result.code,
+        reuseCaptcha: result.reuseCaptcha === true,
+        refreshClaim: result.refreshClaim === true,
+      })
+      await waitForManualRetry(page, remaining(), {
+        preserveCaptcha: result.reuseCaptcha === true,
+        message: result.message,
+        code: result.code,
+      })
+      needsPrepare = result.refreshClaim === true
+      reuseCaptcha = result.reuseCaptcha === true && !result.refreshClaim
     } catch (error) {
-      if (!EXPIRED_CLAIM_CODES.has(Number(error.code)) || expiredRetries >= 1 || Date.now() >= deadline) throw error
-      expiredRetries += 1
-      prepared = await prepareClaim(page, access)
-      if (prepared.outcome === "done") return prepared
+      if (EXPIRED_CLAIM_CODES.has(Number(error.code))) {
+        if (expiredRetries >= 1 || Date.now() >= deadline) throw error
+        expiredRetries += 1
+        needsPrepare = true
+        reuseCaptcha = false
+        continue
+      }
+      if (error?.signIn === "expired" || page.isClosed() || Date.now() >= deadline) throw error
+      reportDiagnostic(onDiagnostic, "manual-exception", { manual: true, attempt, code: error?.code, error })
+      await waitForManualRetry(page, remaining(), { message: error?.message || "验证流程未完成", code: error?.code })
+      needsPrepare = true
+      reuseCaptcha = false
     }
   }
 }
@@ -609,6 +689,7 @@ async function claimDailyPointsOnce({
   executablePath = process.env.RACCOON_BROWSER_EXECUTABLE_PATH || "",
   manual = false,
   manualTimeoutMs = 10 * 60_000,
+  onDiagnostic,
 } = {}) {
   const token = String(access || "").trim().replace(/^Bearer\s+/i, "")
   if (!token) throw new Error("缺少小浣熊 access token")
@@ -678,10 +759,10 @@ async function claimDailyPointsOnce({
       }
       let prepared = await prepareClaim(page, token)
       if (prepared.outcome === "done") return prepared
-      if (manual) return await runManualClaim(page, token, prepared, manualTimeoutMs)
+      if (manual) return await runManualClaim(page, token, prepared, manualTimeoutMs, onDiagnostic)
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          return await runPreparedClaim(page, token, prepared, { manual, manualTimeoutMs })
+          return await runPreparedClaim(page, token, prepared, { manual, manualTimeoutMs, onDiagnostic })
         } catch (error) {
           await debugFailure(page, error, [])
           if (attempt === 0 && EXPIRED_CLAIM_CODES.has(Number(error.code))) {
@@ -722,19 +803,30 @@ export async function claimDailyPoints(options = {}) {
   const manualFallback = options.manualFallback ?? process.env.RACCOON_MANUAL_CLAIM !== "0"
   if (options.manualOnly) {
     try {
-      return await claimManualPoints(options)
+      const result = await claimManualPoints(options)
+      reportDiagnostic(options.onDiagnostic, "manual-result", { manual: true, outcome: result?.outcome })
+      return result
     } catch (error) {
-      throw markCaptchaRejected(error)
+      reportDiagnostic(options.onDiagnostic, "manual-error", { manual: true, code: error?.code, bizCode: error?.bizCode, status: error?.status, error })
+      if (shouldOfferManualClaim(error)) throw markCaptchaRejected(error)
+      throw error
     }
   }
   try {
-    return await claimDailyPointsOnce({ ...options, manual: false })
+    const result = await claimDailyPointsOnce({ ...options, manual: false })
+    reportDiagnostic(options.onDiagnostic, "automatic-result", { manual: false, outcome: result?.outcome })
+    return result
   } catch (error) {
+    reportDiagnostic(options.onDiagnostic, "automatic-error", { manual: false, code: error?.code, bizCode: error?.bizCode, status: error?.status, error })
     if (!manualFallback || !shouldOfferManualClaim(error)) throw error
     try {
-      return await claimManualPoints(options)
+      const result = await claimManualPoints(options)
+      reportDiagnostic(options.onDiagnostic, "manual-result", { manual: true, outcome: result?.outcome })
+      return result
     } catch (manualError) {
-      throw markCaptchaRejected(manualError)
+      reportDiagnostic(options.onDiagnostic, "manual-error", { manual: true, code: manualError?.code, bizCode: manualError?.bizCode, status: manualError?.status, error: manualError })
+      if (shouldOfferManualClaim(manualError)) throw markCaptchaRejected(manualError)
+      throw manualError
     }
   }
 }

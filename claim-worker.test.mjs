@@ -177,6 +177,7 @@ test("manual CAPTCHA waits for the user without dragging the slider", async () =
 
 test("manual CAPTCHA rejection returns a retry instead of closing the browser", async () => {
   const calls = []
+  const diagnostics = []
   const events = {
     async beginAttempt() {},
     async next() { return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } } },
@@ -192,9 +193,52 @@ test("manual CAPTCHA rejection returns a retry instead of closing the browser", 
     async wait() {},
     createAttemptQueue: () => events,
     manual: true,
+    onDiagnostic: (event) => diagnostics.push(event),
   })
-  expect(result).toMatchObject({ outcome: "captcha", manualRetry: true, code: 1000201 })
+  expect(result).toMatchObject({ outcome: "captcha", manualRetry: true, reuseCaptcha: true, refreshClaim: false, code: 1000201 })
   expect(calls).toEqual(["settleBusinessCallback", "dispose"])
+  expect(diagnostics).toContainEqual({ stage: "claim-response", manual: true, attempt: 1, status: 200, code: 1000201 })
+})
+
+test("manual popup closure stays retryable with the same CAPTCHA and claim token", async () => {
+  const events = {
+    async beginAttempt() {},
+    async next() { throw Object.assign(new Error("阿里云验证码已关闭：userDismiss"), { code: "CAPTCHA_CLOSED" }) },
+    dispose() {},
+  }
+  const page = {
+    async evaluate() {},
+    locator() { return { async click() {} } },
+  }
+  const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+    async initialize() {},
+    async wait() {},
+    createAttemptQueue: () => events,
+    manual: true,
+  })
+  expect(result).toMatchObject({ outcome: "captcha", manualRetry: true, reuseCaptcha: true, code: "CAPTCHA_CLOSED" })
+})
+
+test("manual business failure prepares a fresh token only for the vendor refresh codes", async () => {
+  for (const [code, refreshClaim] of [[1000202, true], [1000206, true], [1000205, false]]) {
+    const events = {
+      async beginAttempt() {},
+      async next() { return { kind: "response", status: 409, payload: { code, message: "vendor failure" } } },
+      async settleBusinessCallback() {},
+      dispose() {},
+    }
+    const page = {
+      async evaluate() {},
+      locator() { return { async click() {} } },
+    }
+    const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+      async initialize() {},
+      async wait() {},
+      createAttemptQueue: () => events,
+      manual: true,
+    })
+    expect(result).toMatchObject({ outcome: "captcha", manualRetry: true, reuseCaptcha: false, refreshClaim, code })
+  }
 })
 
 test("a silent CAPTCHA rejection keeps its vendor code instead of waiting for a missing slider", async () => {

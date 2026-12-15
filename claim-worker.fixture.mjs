@@ -41,9 +41,12 @@ export function fakeCaptchaSdk({
   abort = false,
   manualClose = false,
   manualNoResponse = false,
+  manualErrorOnce = false,
 } = {}) {
   return `window.initAliyunCaptcha = async (config) => {
-    if (${JSON.stringify(error)}) {
+    const manual = window.innerWidth <= 500
+    if (${JSON.stringify(error)} || (manual && ${JSON.stringify(manualErrorOnce)} && !window.__fixtureManualError)) {
+      window.__fixtureManualError = true
       config.onError({ message: "fixture SDK initialization failure" })
       return
     }
@@ -64,7 +67,8 @@ export function fakeCaptchaSdk({
     }
     button.onclick = async () => {
       const manual = window.innerWidth <= 500
-      if (manual && ${JSON.stringify(manualClose)}) {
+      if (manual && ${JSON.stringify(manualClose)} && !window.__fixtureManualClosed) {
+        window.__fixtureManualClosed = true
         config.onClose("userDismiss")
         return
       }

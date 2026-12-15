@@ -1897,6 +1897,45 @@ const CLAIM_OPENED = {
 const claimWaiting = new Map()
 
 const claimWaitFile = () => join(dirname(topBalanceFile()), "raccoon-daily-claim.json")
+const claimDiagnosticFile = () => join(dirname(topBalanceFile()), "raccoon-claim-diagnostics.json")
+
+function recordClaimDiagnostic(event) {
+  if (process.env.RACCOON_CLAIM_DIAGNOSTICS === "0") return
+  try {
+    const file = claimDiagnosticFile()
+    let rows = []
+    try {
+      const stored = JSON.parse(readFileSync(file, "utf8"))
+      if (Array.isArray(stored)) rows = stored.slice(-199)
+    } catch {}
+    const row = {
+      at: new Date().toISOString(),
+      stage: String(event?.stage || "unknown").replace(/[^a-z0-9-]/gi, "").slice(0, 60) || "unknown",
+    }
+    for (const key of ["manual", "reuseCaptcha", "refreshClaim"]) {
+      if (typeof event?.[key] === "boolean") row[key] = event[key]
+    }
+    for (const key of ["attempt", "status"]) {
+      if (Number.isFinite(Number(event?.[key]))) row[key] = Number(event[key])
+    }
+    for (const key of ["code", "bizCode", "outcome"]) {
+      if (["string", "number"].includes(typeof event?.[key])) row[key] = String(event[key]).slice(0, 80)
+    }
+    if (event?.detail) {
+      row.detail = String(event.detail)
+        .replace(/https?:\/\/[^\s)]+/gi, "<url>")
+        .replace(/\b[\da-f]{8}-[\da-f-]{27,}\b/gi, "<id>")
+        .replace(/\b1\d{10}\b/g, "<phone>")
+        .replace(/[A-Za-z0-9_-]{32,}/g, "<redacted>")
+        .slice(0, 240)
+    }
+    rows.push(row)
+    mkdirSync(dirname(file), { recursive: true })
+    const temporary = `${file}.${process.pid}.tmp`
+    writeFileSync(temporary, JSON.stringify(rows, null, 2))
+    renameSync(temporary, file)
+  } catch {}
+}
 
 function readClaimWaits() {
   try {
@@ -1964,7 +2003,12 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false } 
     const blocked = manual ? null : claimRetryBlock(key)
     if (blocked) return { outcome: "backoff", ...blocked }
     try {
-      const result = await runner({ access: a.access, refresh: a.refresh || "", ...(manual ? { manualOnly: true } : {}) })
+      const result = await runner({
+        access: a.access,
+        refresh: a.refresh || "",
+        ...(manual ? { manualOnly: true } : {}),
+        ...(runner === claimDailyPoints ? { onDiagnostic: recordClaimDiagnostic } : {}),
+      })
       if (result?.outcome === "claimed") clearClaimRetry(key, { captchaSolved: true })
       else if (result?.outcome === "done" || result?.outcome === "inactive") clearClaimRetry(key)
       else if (result?.outcome === "captcha" && result?.manualAction === "terms") clearClaimRetry(key)
@@ -2952,6 +2996,8 @@ export const _internal = {
   scheduleClaimRetry,
   clearClaimRetry,
   resetClaimRetries,
+  recordClaimDiagnostic,
+  claimDiagnosticFile,
   claimRetryState,
   claimCircuit,
   checkInAccount,
