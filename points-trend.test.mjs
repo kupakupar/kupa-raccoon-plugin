@@ -31,6 +31,7 @@ test("aggregate history carries each account forward and selects one exactly", (
   }
   expect(aggregateBalanceHistory(history, { now }).points.map((point) => point.amount)).toEqual([150, 130, 120])
   expect(aggregateBalanceHistory(history, { now, account: "A" }).points.map((point) => point.amount)).toEqual([100, 80])
+  expect(aggregateBalanceHistory(history, { now, account: "A" }).accountNames).toEqual(["a", "b"])
   expect(aggregateBalanceHistory(history, { now }).accountNames).toEqual(["a", "b"])
 })
 
@@ -143,6 +144,32 @@ test("trend reader merges the host's existing balance history", () => {
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
+test("trend reader keeps a valid host history when the plugin history is missing or damaged", () => {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-independent-"))
+  try {
+    const file = join(dir, "raccoon-points-history.json")
+    const hostFile = join(dir, "balance-history.json")
+    const now = Date.now()
+    writeFileSync(hostFile, JSON.stringify({ "raccoon|host": [{ at: at(now, -1), amount: 100 }, { at: at(now, 0), amount: 80 }] }))
+    const read = createBalanceTrendReader(file, { hostFile })
+    expect(read({ now }).points.map((point) => point.amount)).toEqual([100, 80])
+    writeFileSync(file, "{damaged")
+    expect(read({ now }).points.map((point) => point.amount)).toEqual([100, 80])
+    writeFileSync(file, JSON.stringify({ "raccoon|plugin": [{ at: at(now, 0), amount: 50 }] }))
+    expect(read({ now }).accountNames).toEqual(["host", "plugin"])
+    writeFileSync(hostFile, "{damaged")
+    expect(read({ now }).accountNames).toEqual(["plugin"])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test("high-frequency readings collapse into fixed five-minute buckets", () => {
+  const now = Math.floor(Date.now() / 300_000) * 300_000
+  let history = {}
+  for (let minute = 0; minute <= 60; minute++) history = appendBalancePoint(history, "frequent", 1000 - minute, now + minute * 60_000)
+  expect(history["raccoon|frequent"]).toHaveLength(13)
+  expect(history["raccoon|frequent"].at(-1)).toMatchObject({ at: now + 60 * 60_000, amount: 940 })
+})
+
 test("trend reader exposes only local balance points, not credentials", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-"))
   try {
@@ -160,7 +187,7 @@ test("a windowed account keeps its own decimal balance history", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-trend-write-"))
   try {
     const file = join(dir, "raccoon-points-history.json")
-    const now = Date.now()
+    const now = Math.floor(Date.now() / 300_000) * 300_000
     expect(recordBalancePoint(file, "account-a", 100.25, now)).toBe(true)
     expect(recordBalancePoint(file, "account-a", 99.75, now + 60_000)).toBe(true)
     expect(recordBalancePoint(file, "account-a", 90.5, now + 10 * 60_000)).toBe(true)

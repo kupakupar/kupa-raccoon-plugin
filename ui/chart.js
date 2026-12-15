@@ -1,5 +1,6 @@
 (() => {
   const app = document.getElementById("app");
+  const scriptBase = document.currentScript?.src || location.href;
   const params = new URLSearchParams(location.search);
   const compact = params.get("panel") === "1";
   const fixedAccount = params.get("account") || "";
@@ -77,13 +78,20 @@
   }
   async function load() {
     if (reading) return; reading = true;
-    try {
-      const query = account ? `?account=${encodeURIComponent(account)}` : "";
-      const response = await fetch(new URL(`api/trend${query}`, location.href), { cache:"no-store" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      draw(await response.json());
-    } catch (error) { app.replaceChildren(text("div", "empty error", `积分趋势读取失败：${error.message}`)); }
-    finally { reading = false; }
+    const script = document.createElement("script");
+    const query = `?at=${Date.now()}${account ? `&account=${encodeURIComponent(account)}` : ""}`;
+    script.src = new URL(`trend.js${query}`, scriptBase).href;
+    script.onload = () => {
+      try { draw(globalThis.__raccoonTrend || {}); }
+      catch (error) { app.replaceChildren(text("div", "empty error", `积分趋势读取失败：${error.message}`)); }
+      finally { reading = false; script.remove(); }
+    };
+    script.onerror = () => {
+      reading = false;
+      script.remove();
+      app.replaceChildren(text("div", "empty error", "积分趋势读取失败：数据脚本加载失败"));
+    };
+    document.head.append(script);
   }
   const schedule = () => { clearInterval(timer); timer = setInterval(() => { if (globalThis.magpie?.visible !== false) load(); }, 60000); };
   if (globalThis.magpie) magpie.onVisibility(visible => { if (visible) load(); });

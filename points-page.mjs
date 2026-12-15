@@ -9,7 +9,7 @@ const pageHeaders = {
   "Cache-Control": "no-store",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors * wails:; base-uri 'none'; form-action 'none'",
+  "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'self' data:; frame-ancestors * wails:; base-uri 'none'; form-action 'none'",
 }
 
 export async function startPointsPage({ port, file, hostFile = "", host = "127.0.0.1" } = {}) {
@@ -25,6 +25,13 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
       const account = String(url.searchParams.get("account") || "").slice(0, 256)
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" })
       response.end(request.method === "HEAD" ? undefined : JSON.stringify(read({ account })))
+      return
+    }
+    if (url.pathname === "/trend.js") {
+      const account = String(url.searchParams.get("account") || "").slice(0, 256)
+      const trend = JSON.stringify(read({ account })).replace(/</g, "\\u003c")
+      response.writeHead(200, { ...pageHeaders, "Content-Type": "text/javascript; charset=utf-8" })
+      response.end(request.method === "HEAD" ? undefined : `globalThis.__raccoonTrend=${trend};\n`)
       return
     }
     if (url.pathname === "/chart.js") {
