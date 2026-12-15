@@ -800,7 +800,7 @@ async function claimManualPoints(options) {
 }
 
 export async function claimDailyPoints(options = {}) {
-  const manualFallback = options.manualFallback ?? process.env.RACCOON_MANUAL_CLAIM !== "0"
+  const manualFallback = options.manualFallback ?? process.env.RACCOON_MANUAL_CLAIM === "1"
   if (options.manualOnly) {
     try {
       const result = await claimManualPoints(options)

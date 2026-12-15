@@ -24,6 +24,7 @@ function readBody(request) {
 }
 
 async function runScenario(name, scenario) {
+  if (scenario.manualFallback === undefined) delete process.env.RACCOON_MANUAL_CLAIM
   const claims = []
   const prepares = []
   const server = createServer(async (request, response) => {
@@ -257,6 +258,7 @@ const scenarios = {
     },
   },
   "manual-success": {
+    manualFallback: true,
     sdk: { mode: "silent" },
     claim({ number }) {
       return { payload: number === 1 ? captchaRejected : claimed }
@@ -274,6 +276,7 @@ const scenarios = {
     },
   },
   "manual-retry": {
+    manualFallback: true,
     sdk: { mode: "silent" },
     claim({ number }) {
       return { payload: number <= 2 ? captchaRejected : claimed }
@@ -332,6 +335,7 @@ const scenarios = {
     },
   },
   "manual-closed": {
+    manualFallback: true,
     sdk: { mode: "silent", manualClose: true },
     claim({ number }) {
       return { payload: number === 1 ? captchaRejected : claimed }
@@ -345,6 +349,7 @@ const scenarios = {
     },
   },
   "manual-sdk-retry": {
+    manualFallback: true,
     sdk: { mode: "silent", manualErrorOnce: true },
     claim({ number }) {
       return { payload: number === 1 ? captchaRejected : claimed }
@@ -358,6 +363,7 @@ const scenarios = {
     },
   },
   "manual-prepare-retry": {
+    manualFallback: true,
     sdk: { mode: "silent", manualErrorOnce: true },
     prepare({ number }) {
       if (number === 3) return { status: 500, payload: { code: 1000202, message: "fixture prepare failure" } }
@@ -377,6 +383,7 @@ const scenarios = {
     },
   },
   "manual-timeout": {
+    manualFallback: true,
     sdk: { mode: "silent", manualNoResponse: true },
     manualTimeoutMs: 50,
     claim({ number }) {
@@ -402,6 +409,18 @@ const scenarios = {
       assert.equal(prepares.length, 1)
       assert.equal(claims.length, 1)
       assert.equal(launchOptions.length, 1)
+    },
+  },
+  "manual-default-off": {
+    sdk: { mode: "silent" },
+    claim() { return { payload: captchaRejected } },
+    rejected({ error, claims, prepares, launchOptions }) {
+      assert.equal(error.code, 1000201)
+      assert.equal(error.captchaRejected, undefined)
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(launchOptions[0].headless, true)
     },
   },
 }

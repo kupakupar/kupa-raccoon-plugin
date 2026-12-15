@@ -22,6 +22,7 @@ beforeEach(() => {
   process.env.RACCOON_MAIN_SITE_URL = "http://127.0.0.1:9"
   process.env.RACCOON_AUTO_CLAIM = "0"
   process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS = "0"
+  delete process.env.RACCOON_MANUAL_CLAIM
   // the top balance a past host saw is kept on disk: never the real ~/.config
   topDir = mkdtempSync(join(tmpdir(), "raccoon-top-"))
   process.env.RACCOON_TOP_BALANCE_FILE = join(topDir, "raccoon-top-balance.json")
@@ -36,6 +37,7 @@ afterEach(() => {
   }
   delete process.env.RACCOON_MAIN_SITE_URL
   delete process.env.RACCOON_AUTO_CLAIM
+  delete process.env.RACCOON_MANUAL_CLAIM
   delete process.env.RACCOON_BOX_AGENT_CONFIG_DIR
   delete process.env.RACCOON_TOP_BALANCE_FILE
   delete process.env.RACCOON_BILL_CREDIT_TIMEOUT_MS
@@ -3868,7 +3870,7 @@ test("an already claimed day never starts the CAPTCHA worker", async () => {
   expect(runnerCalls).toBe(0)
 })
 
-test("a CAPTCHA worker failure is retryable and keeps the manual claim instructions", async () => {
+test("an automatic slider failure retries without requiring manual verification", async () => {
   delete process.env.RACCOON_AUTO_CLAIM
   raccoon2211Server({ claim: claimable(), bills: () => [] })
   const hooks = await RaccoonAuthPlugin({
@@ -3878,7 +3880,9 @@ test("a CAPTCHA worker failure is retryable and keeps the manual claim instructi
   const result = await hooks.auth.checkin(async () => raccoonAuth1809())
   expect(result.outcome).toBe("failed")
   expect(result.message).toContain("playwright-core is unavailable")
-  expect(result.message).toContain("每日积分领取")
+  expect(result.message).toContain("自动滑块")
+  expect(result.message).toContain("无需手动操作")
+  expect(result.message).not.toContain("客户端或网页版")
   expect(Date.parse(result.until)).toBeGreaterThan(Date.now())
 })
 
@@ -4107,6 +4111,7 @@ test("usage shows split point pools and actual decimal consumption without takin
 const raccoonAuth2290 = () => ({ ...raccoonAuth1809(), accountId: "Raccoon-2290" })
 
 test("credits waiting to be claimed put a direct manual-CAPTCHA button on the card", async () => {
+  process.env.RACCOON_MANUAL_CLAIM = "1"
   const today = _internal.beijingTodayKey()
   const yesterday = beijingDayBefore(today)
   const items = [dailyGrant("d-y", yesterday)]
@@ -4146,6 +4151,17 @@ test("credits waiting to be claimed put a direct manual-CAPTCHA button on the ca
   _internal.claimWaiting.clear()
   expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toBeUndefined()
   expect(calls.claimAsked).toEqual([])
+})
+
+test("automatic slider mode does not show a manual claim button", async () => {
+  const yesterday = beijingDayBefore(_internal.beijingTodayKey())
+  raccoon2211Server({ claim: claimable(), bills: () => [dailyGrant("d-y", yesterday)] })
+  const hooks = await RaccoonAuthPlugin({ client: {}, magpie: { cardActions: true } })
+  expect((await hooks.auth.checkin(async () => raccoonAuth2290())).outcome).toBe("captcha")
+  expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toBeUndefined()
+  const action = await hooks.auth.action(async () => raccoonAuth2290(), {}, { id: "daily-claim" })
+  expect(action).toMatchObject({ outcome: "failed" })
+  expect(action.message).toContain("无需手动操作")
 })
 
 test("an explicit manual claim bypasses automatic backoff and requests manualOnly", async () => {

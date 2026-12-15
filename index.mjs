@@ -1864,6 +1864,8 @@ async function grantBillsToday(token, today) {
 // as the fallback when the browser or captcha rejects the attempt.
 const DAILY_CLAIM_HINT =
   "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（https://www.xiaohuanxiong.com/work）「资源用量 › 积分明细」点「每日积分领取」，完成验证后到账"
+const AUTO_DAILY_CLAIM_RETRY_HINT = "今日每日积分待领取：自动滑块未通过时会按退避自动重试，无需手动操作"
+const manualClaimEnabled = () => process.env.RACCOON_MANUAL_CLAIM === "1"
 
 // CLAIM_PAGE is where the day's credits are claimed: Raccoon's web app,
 // whose sidebar opens the day's claim card on its own while they wait.
@@ -2109,7 +2111,7 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, 
   }
   const dailyClaimFailure = (reason, { captchaRejected = false, retryAt } = {}) => {
     const nextRetryAt = retryAt ?? scheduleClaimRetry(claimAccount, { captchaRejected })
-    const failureMessage = `自动领取每日积分失败：${reason}；${DAILY_CLAIM_HINT}`
+    const failureMessage = `自动领取每日积分失败：${reason}；${manualClaimEnabled() ? DAILY_CLAIM_HINT : AUTO_DAILY_CLAIM_RETRY_HINT}`
     return {
       outcome: "failed",
       ...(onboardingPts > 0 ? { credit: onboardingPts } : {}),
@@ -2844,7 +2846,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             user: a.cardName || a.accountId || a.name || a.uid,
             // while the day's credits wait, a button that opens the plugin's
             // manual CAPTCHA window; older hosts ignore the field
-            ...(magpie?.cardActions && claimWaitsToday(usageAccount(a)) ? { actions: [CLAIM_ACTION] } : {}),
+            ...(magpie?.cardActions && manualClaimEnabled() && claimWaitsToday(usageAccount(a)) ? { actions: [CLAIM_ACTION] } : {}),
             signIn: result.stale ? "kept" : "renewed",
           }
         } catch (e) {
@@ -2858,6 +2860,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
       // but remains inside the same account and global browser queues.
       async action(getAuth, provider, { id } = {}) {
         if (id !== CLAIM_ACTION.id) throw new Error(`Raccoon's card has no action ${JSON.stringify(String(id))}`)
+        if (!manualClaimEnabled()) return { outcome: "failed", message: AUTO_DAILY_CLAIM_RETRY_HINT }
         const auth = await getAuth()
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
