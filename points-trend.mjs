@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname } from "node:path"
 
 const DAY = 86_400_000
@@ -198,23 +198,24 @@ export function aggregateBalanceHistory(history, { now = Date.now(), account = "
 }
 
 export function createBalanceTrendReader(file, { hostFile = "" } = {}) {
-  let cached = { mtimeMs: -1, hostMtimeMs: -1, history: {} }
+  let cached = { source: undefined, hostSource: undefined, history: {} }
+  const readSource = (path) => {
+    try { return readFileSync(path, "utf8") } catch { return null }
+  }
+  const parseSource = (source) => {
+    try {
+      const parsed = JSON.parse(source)
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
   return ({ account = "", now = Date.now() } = {}) => {
-    let mtimeMs = -1
-    let hostMtimeMs = -1
-    try { mtimeMs = statSync(file).mtimeMs } catch {}
-    try { hostMtimeMs = hostFile ? statSync(hostFile).mtimeMs : -1 } catch {}
-    if (mtimeMs !== cached.mtimeMs || hostMtimeMs !== cached.hostMtimeMs) {
-      let history = {}
-      let host = {}
-      try {
-        const parsed = JSON.parse(readFileSync(file, "utf8"))
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) history = parsed
-      } catch {}
-      try {
-        const parsed = hostFile ? JSON.parse(readFileSync(hostFile, "utf8")) : {}
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) host = parsed
-      } catch {}
+    const source = readSource(file)
+    const hostSource = hostFile ? readSource(hostFile) : null
+    if (source !== cached.source || hostSource !== cached.hostSource) {
+      const history = parseSource(source)
+      const host = parseSource(hostSource)
       const merged = {}
       for (const source of [host, history]) {
         for (const [key, rows] of Object.entries(source)) {
@@ -225,7 +226,7 @@ export function createBalanceTrendReader(file, { hostFile = "" } = {}) {
           merged[canonical] = [...unique.values()].sort((left, right) => pointTime(left?.at) - pointTime(right?.at))
         }
       }
-      cached = { mtimeMs, hostMtimeMs, history: merged }
+      cached = { source, hostSource, history: merged }
     }
     return aggregateBalanceHistory(cached.history, { account, now })
   }

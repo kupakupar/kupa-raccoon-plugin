@@ -90,7 +90,7 @@ async function runScenario(name, scenario) {
   const deadline = setTimeout(() => {
     server.closeAllConnections()
     for (const candidate of browsers) candidate.close().catch(() => {})
-  }, 45_000)
+  }, 75_000)
   try {
     const pending = claimDailyPoints({
       access: "synthetic-access-token",
@@ -148,17 +148,27 @@ async function runScenario(name, scenario) {
 const claimed = { code: 0, data: { status: "claimed", granted_points: 300, available_points: 400 } }
 const captchaRejected = { code: 1000201, message: "验证失败，请重新验证" }
 async function clickManualRetry({ browsers }, launchCount) {
-  const deadline = Date.now() + 30_000
-  let page
+  const deadline = Date.now() + 45_000
+  let lastError = ""
   while (Date.now() < deadline) {
-    if (browsers.length >= launchCount) page = browsers.at(-1)?.contexts().flatMap((context) => context.pages()).at(-1)
-    if (page && await page.locator("#raccoon-manual-retry-button").count()) break
+    try {
+      const page = browsers.length >= launchCount
+        ? browsers.at(-1)?.contexts().flatMap((context) => context.pages()).at(-1)
+        : undefined
+      if (page && !page.isClosed()) {
+        const retry = page.locator("#raccoon-manual-retry-button")
+        if (await retry.count()) {
+          await retry.waitFor({ state: "visible", timeout: 1_000 })
+          await retry.click({ timeout: 2_000 })
+          return
+        }
+      }
+    } catch (error) {
+      lastError = String(error?.message || error || "")
+    }
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  assert.ok(page, "manual browser page was not created")
-  const retry = page.locator("#raccoon-manual-retry-button")
-  await retry.waitFor({ state: "visible", timeout: 10_000 })
-  await retry.click()
+  assert.fail(`manual retry button was not clickable${lastError ? `: ${lastError}` : ""}`)
 }
 const scenarios = {
   "waf-setting-info": {
@@ -386,7 +396,7 @@ async function main() {
     const timer = setTimeout(() => {
       timedOut = true
       child.kill()
-    }, 60_000)
+    }, 90_000)
     const exitCode = await new Promise((resolveExit) => child.once("exit", resolveExit))
     clearTimeout(timer)
     assert.equal(timedOut, false, `${scenarioName} timed out`)

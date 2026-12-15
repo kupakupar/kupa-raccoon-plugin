@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { aggregateBalanceHistory, appendBalancePoint, balanceTrend, createBalanceTrendReader, recentBalanceUsage, recordBalancePoint, summarizeBalanceUsage } from "./points-trend.mjs"
@@ -153,9 +153,14 @@ test("trend reader keeps a valid host history when the plugin history is missing
     writeFileSync(hostFile, JSON.stringify({ "raccoon|host": [{ at: at(now, -1), amount: 100 }, { at: at(now, 0), amount: 80 }] }))
     const read = createBalanceTrendReader(file, { hostFile })
     expect(read({ now }).points.map((point) => point.amount)).toEqual([100, 80])
-    writeFileSync(file, "{damaged")
+    const valid = JSON.stringify({ "raccoon|plugin": [{ at: at(now, 0), amount: 50 }] })
+    const damaged = "{".padEnd(valid.length, "x")
+    const sameTime = new Date("2026-01-01T00:00:00Z")
+    writeFileSync(file, damaged)
+    utimesSync(file, sameTime, sameTime)
     expect(read({ now }).points.map((point) => point.amount)).toEqual([100, 80])
-    writeFileSync(file, JSON.stringify({ "raccoon|plugin": [{ at: at(now, 0), amount: 50 }] }))
+    writeFileSync(file, valid)
+    utimesSync(file, sameTime, sameTime)
     expect(read({ now }).accountNames).toEqual(["host", "plugin"])
     writeFileSync(hostFile, "{damaged")
     expect(read({ now }).accountNames).toEqual(["plugin"])
