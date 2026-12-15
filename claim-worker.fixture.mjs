@@ -17,6 +17,15 @@ export const chromium = {
       globalThis.__raccoonClaimFixtureContextOptions ||= []
       globalThis.__raccoonClaimFixtureContextOptions.push({ ...contextOptions })
       const context = await newContext(contextOptions)
+      const addCookies = context.addCookies.bind(context)
+      context.addCookies = async (...args) => {
+        if (globalThis.__raccoonClaimFixtureCookieFailures > 0) {
+          globalThis.__raccoonClaimFixtureCookieFailures -= 1
+          await browser.close()
+          throw new Error("browserContext.addCookies: Target page, context or browser has been closed")
+        }
+        return addCookies(...args)
+      }
       await context.addInitScript({ content: globalThis.__raccoonClaimFixtureSdk })
       return context
     }

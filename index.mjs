@@ -1869,13 +1869,12 @@ const DAILY_CLAIM_HINT =
 // whose sidebar opens the day's claim card on its own while they wait.
 const CLAIM_PAGE = `${SITE}/work`
 
-// CLAIM_ACTION is the manual fallback while the day's credits wait: a click
-// opens CLAIM_PAGE in the user's own browser, where Raccoon's page asks
-// prepare, runs its own captcha and claims under the user's own sign-in.
+// CLAIM_ACTION opens the plugin's small manual-CAPTCHA window directly. An
+// explicit click bypasses automatic backoff, but still uses the serial queue.
 const CLAIM_ACTION = {
   id: "daily-claim",
-  label: "Claim daily credits",
-  labels: { zh: "领取每日积分", "zh-TW": "領取每日積分", ja: "デイリーポイントを受け取る", de: "Tagespunkte abholen" },
+  label: "Verify & claim daily credits",
+  labels: { zh: "手动验证领取", "zh-TW": "手動驗證領取", ja: "手動で認証して受け取る", de: "Manuell bestätigen und abholen" },
 }
 
 // CLAIM_OPENED is what the card says after the click.
@@ -1958,14 +1957,14 @@ function serializeDailyClaim(run) {
   return pending
 }
 
-async function runDailyClaim(a, runner, { forceSerial = false } = {}) {
+async function runDailyClaim(a, runner, { forceSerial = false, manual = false } = {}) {
   const key = checkInAccount(a)
   if (claimInFlight.has(key)) return claimInFlight.get(key)
   const run = async () => {
-    const blocked = claimRetryBlock(key)
+    const blocked = manual ? null : claimRetryBlock(key)
     if (blocked) return { outcome: "backoff", ...blocked }
     try {
-      const result = await runner({ access: a.access, refresh: a.refresh || "" })
+      const result = await runner({ access: a.access, refresh: a.refresh || "", ...(manual ? { manualOnly: true } : {}) })
       if (result?.outcome === "claimed") clearClaimRetry(key, { captchaSolved: true })
       else if (result?.outcome === "done" || result?.outcome === "inactive") clearClaimRetry(key)
       else if (result?.outcome === "captcha" && result?.manualAction === "terms") clearClaimRetry(key)
@@ -2799,9 +2798,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             // The card's name: the phone when the record has one, else what
             // the account is called (an older record has no phone).
             user: a.cardName || a.accountId || a.name || a.uid,
-            // while the day's credits wait, a button that opens Raccoon's
-            // own claim page (plugins #2290); a magpie that shows card
-            // buttons says so, an older one and OpenCode ignore the field
+            // while the day's credits wait, a button that opens the plugin's
+            // manual CAPTCHA window; older hosts ignore the field
             ...(magpie?.cardActions && claimWaitsToday(usageAccount(a)) ? { actions: [CLAIM_ACTION] } : {}),
             signIn: result.stale ? "kept" : "renewed",
           }
@@ -2812,12 +2810,37 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           }
         }
       },
-      // the card's button (CLAIM_ACTION), on the user's click alone: it
-      // opens Raccoon's web app in the user's browser, where Raccoon's own
-      // page runs its captcha and claims; nothing is sent from here
+      // Explicit manual verification skips automatic sliding and backoff,
+      // but remains inside the same account and global browser queues.
       async action(getAuth, provider, { id } = {}) {
         if (id !== CLAIM_ACTION.id) throw new Error(`Raccoon's card has no action ${JSON.stringify(String(id))}`)
-        return { url: CLAIM_PAGE, ...CLAIM_OPENED }
+        const auth = await getAuth()
+        if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
+          return { outcome: "failed", message: "not signed in" }
+        }
+        let a
+        try {
+          ;({ a } = await currentAuth(client, auth, false, { getAuth }))
+        } catch (e) {
+          return { outcome: "failed", message: e?.message ?? String(e) }
+        }
+        const result = await runDailyClaim(a, claimRunner || claimDailyPoints, {
+          manual: true,
+          forceSerial: options?.serializeClaimRunner === true,
+        })
+        if (result?.outcome === "claimed" || result?.outcome === "done") {
+          setClaimWait(usageAccount(a), "")
+          return {
+            ...result,
+            message: result.outcome === "claimed"
+              ? `手动验证成功，已领取${result.grantedPoints !== undefined ? ` ${result.grantedPoints}` : ""} 积分`
+              : "今日每日积分已领取",
+          }
+        }
+        if (result?.outcome === "captcha" && result?.manualAction === "terms") {
+          return { ...result, url: CLAIM_PAGE, ...CLAIM_OPENED }
+        }
+        return result
       },
       async checkin(getAuth) {
         const auth = await getAuth()

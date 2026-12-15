@@ -4079,38 +4079,43 @@ test("usage shows split point pools and actual decimal consumption without takin
   expect(usage.consumption).toMatchObject({ amount: 2, rows: 2, todayComplete: true, sevenDaysComplete: true, byProduct: { work: 1.25, code: 0.75 } })
 })
 
-// plugins #2290 (ospfx): the captcha is the user's to answer, in Raccoon's
-// own page. While the day's credits wait, the card has a button that opens
-// that page in the user's browser; the plugin sends nothing for it.
+// plugins #2290 (ospfx): while the day's credits wait, the card opens the
+// plugin's own small manual-CAPTCHA window on the user's explicit click.
 const raccoonAuth2290 = () => ({ ...raccoonAuth1809(), accountId: "Raccoon-2290" })
 
-test("credits waiting to be claimed put a button on the card that opens Raccoon's page and sends nothing (plugins #2290)", async () => {
+test("credits waiting to be claimed put a direct manual-CAPTCHA button on the card", async () => {
   const today = _internal.beijingTodayKey()
   const yesterday = beijingDayBefore(today)
   const items = [dailyGrant("d-y", yesterday)]
   const calls = raccoon2211Server({ claim: claimable(), bills: () => items })
-  const hooks = await RaccoonAuthPlugin({ client: {}, magpie: { cardActions: true } })
+  const manualCalls = []
+  const hooks = await RaccoonAuthPlugin({ client: {}, magpie: { cardActions: true }, claimRunner: async (options) => {
+    manualCalls.push(options)
+    return { outcome: "claimed", grantedPoints: 300 }
+  } })
   // not before the check-in has seen them wait
   expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toBeUndefined()
   expect((await hooks.auth.checkin(async () => raccoonAuth2290())).outcome).toBe("captcha")
   const u = await hooks.auth.usage(async () => raccoonAuth2290())
   expect(u.error).toBeUndefined()
   expect(u.actions).toEqual([_internal.CLAIM_ACTION])
-  expect(u.actions[0]).toMatchObject({ id: "daily-claim", labels: { zh: "领取每日积分" } })
+  expect(u.actions[0]).toMatchObject({ id: "daily-claim", labels: { zh: "手动验证领取" } })
 
-  // the click: Raccoon's own page, opened in the browser, and no request
-  const sent = calls.all.length
-  const r = await hooks.auth.action(async () => raccoonAuth2290(), {}, { id: "daily-claim" })
-  expect(r.url).toBe("https://www.xiaohuanxiong.com/work")
-  expect(r.messages.zh).toContain("领取积分")
-  expect(r.message).toContain("browser")
-  expect(calls.all.length).toBe(sent)
-  expect(calls.claimAsked).toEqual([])
-  await expect(hooks.auth.action(async () => raccoonAuth2290(), {}, { id: "claim-it" })).rejects.toThrow("no action")
-
-  // a restarted host still shows it: magpie asks a captcha's check-in no more that day
+  // a restarted host still shows it before the manual session succeeds
   _internal.claimWaiting.clear()
   expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toEqual([_internal.CLAIM_ACTION])
+
+  const sent = calls.all.length
+  const r = await hooks.auth.action(async () => raccoonAuth2290(), {}, { id: "daily-claim" })
+  expect(r.outcome).toBe("claimed")
+  expect(r.url).toBeUndefined()
+  expect(r.message).toContain("300")
+  expect(manualCalls).toHaveLength(1)
+  expect(manualCalls[0].manualOnly).toBe(true)
+  expect(calls.all.length).toBe(sent)
+  expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toBeUndefined()
+  expect(calls.claimAsked).toEqual([])
+  await expect(hooks.auth.action(async () => raccoonAuth2290(), {}, { id: "claim-it" })).rejects.toThrow("no action")
 
   // claimed in Raccoon: the day's grant is in the bills, and the button goes
   items.unshift(dailyGrant("d-t", today))
@@ -4118,6 +4123,21 @@ test("credits waiting to be claimed put a button on the card that opens Raccoon'
   _internal.claimWaiting.clear()
   expect((await hooks.auth.usage(async () => raccoonAuth2290())).actions).toBeUndefined()
   expect(calls.claimAsked).toEqual([])
+})
+
+test("an explicit manual claim bypasses automatic backoff and requests manualOnly", async () => {
+  const a = { uid: "manual-user", access: "synthetic-access", refresh: "" }
+  const key = _internal.checkInAccount(a)
+  _internal.scheduleClaimRetry(key, { captchaRejected: true })
+  expect(_internal.claimRetryBlock(key)).not.toBeNull()
+  let options
+  const result = await _internal.runDailyClaim(a, async (received) => {
+    options = received
+    return { outcome: "claimed", grantedPoints: 300 }
+  }, { manual: true })
+  expect(result.outcome).toBe("claimed")
+  expect(options.manualOnly).toBe(true)
+  expect(_internal.claimRetryBlock(key)).toBeNull()
 })
 
 test("no claim button for a magpie without card buttons, credits claimed, or a day gone by (plugins #2290)", async () => {

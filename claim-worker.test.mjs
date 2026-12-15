@@ -175,6 +175,28 @@ test("manual CAPTCHA waits for the user without dragging the slider", async () =
   ])
 })
 
+test("manual CAPTCHA rejection returns a retry instead of closing the browser", async () => {
+  const calls = []
+  const events = {
+    async beginAttempt() {},
+    async next() { return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } } },
+    async settleBusinessCallback() { calls.push("settleBusinessCallback") },
+    dispose() { calls.push("dispose") },
+  }
+  const page = {
+    async evaluate() {},
+    locator() { return { async click() {} } },
+  }
+  const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+    async initialize() {},
+    async wait() {},
+    createAttemptQueue: () => events,
+    manual: true,
+  })
+  expect(result).toMatchObject({ outcome: "captcha", manualRetry: true, code: 1000201 })
+  expect(calls).toEqual(["settleBusinessCallback", "dispose"])
+})
+
 test("a silent CAPTCHA rejection keeps its vendor code instead of waiting for a missing slider", async () => {
   const events = {
     async beginAttempt() {},

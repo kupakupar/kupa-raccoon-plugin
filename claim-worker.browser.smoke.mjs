@@ -78,6 +78,7 @@ async function runScenario(name, scenario) {
   const address = server.address()
   const origin = `http://127.0.0.1:${address.port}`
   globalThis.__raccoonClaimFixtureSdk = fakeCaptchaSdk(scenario.sdk)
+  globalThis.__raccoonClaimFixtureCookieFailures = scenario.cookieFailures || 0
   let browser = globalThis.__raccoonClaimFixtureBrowser
   globalThis.__raccoonClaimFixtureBrowsers ||= []
   globalThis.__raccoonClaimFixtureLaunchOptions ||= []
@@ -91,7 +92,7 @@ async function runScenario(name, scenario) {
     for (const candidate of browsers) candidate.close().catch(() => {})
   }, 45_000)
   try {
-    const result = await claimDailyPoints({
+    const pending = claimDailyPoints({
       access: "synthetic-access-token",
       refresh: "synthetic-refresh-token",
       headless: true,
@@ -100,13 +101,16 @@ async function runScenario(name, scenario) {
       origin,
       playwrightModule: fixtureModule,
       manualFallback: scenario.manualFallback,
+      manualOnly: scenario.manualOnly,
       manualTimeoutMs: scenario.manualTimeoutMs,
     })
-    browser = globalThis.__raccoonClaimFixtureBrowser
+    if (scenario.during) await scenario.during({ claims, prepares, browsers, launchOptions })
+    const result = await pending
+    browser = globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions })
     return { name, ok: true, prepares: prepares.length, claims: claims.length }
   } catch (error) {
-    browser = browser || globalThis.__raccoonClaimFixtureBrowser
+    browser = browser || globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     if (scenario.rejected) {
       await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions })
       return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
@@ -114,7 +118,7 @@ async function runScenario(name, scenario) {
     throw new Error(`${name}: ${error.stack || error}\nclaims=${claims.length} prepares=${prepares.length} launches=${launchOptions.length}`)
   } finally {
     clearTimeout(deadline)
-    browser = browser || globalThis.__raccoonClaimFixtureBrowser
+    browser = browser || globalThis.__raccoonClaimFixtureBrowser || browsers.at(-1)
     for (const candidate of browsers) {
       for (const page of candidate.contexts().flatMap((context) => context.pages()) || []) {
         idle.push({
@@ -133,6 +137,7 @@ async function runScenario(name, scenario) {
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
     delete globalThis.__raccoonClaimFixtureSdk
+    delete globalThis.__raccoonClaimFixtureCookieFailures
     delete globalThis.__raccoonClaimFixtureBrowser
     delete globalThis.__raccoonClaimFixtureBrowsers
     delete globalThis.__raccoonClaimFixtureLaunchOptions
@@ -142,6 +147,19 @@ async function runScenario(name, scenario) {
 
 const claimed = { code: 0, data: { status: "claimed", granted_points: 300, available_points: 400 } }
 const captchaRejected = { code: 1000201, message: "验证失败，请重新验证" }
+async function clickManualRetry({ browsers }, launchCount) {
+  const deadline = Date.now() + 30_000
+  let page
+  while (Date.now() < deadline) {
+    if (browsers.length >= launchCount) page = browsers.at(-1)?.contexts().flatMap((context) => context.pages()).at(-1)
+    if (page && await page.locator("#raccoon-manual-retry-button").count()) break
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.ok(page, "manual browser page was not created")
+  const retry = page.locator("#raccoon-manual-retry-button")
+  await retry.waitFor({ state: "visible", timeout: 10_000 })
+  await retry.click()
+}
 const scenarios = {
   "waf-setting-info": {
     wafSettingInfo: true,
@@ -241,6 +259,64 @@ const scenarios = {
       assert.equal(launchOptions[1].headless, false)
       assert.ok(launchOptions[1].args.includes("--window-size=480,760"))
       assert.deepEqual(contextOptions.at(-1).viewport, { width: 420, height: 640 })
+    },
+  },
+  "manual-retry": {
+    sdk: { mode: "silent" },
+    claim({ number }) {
+      return { payload: number <= 2 ? captchaRejected : claimed }
+    },
+    async during(context) { await clickManualRetry(context, 2) },
+    async assert({ result, claims, prepares, browsers, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 3)
+      assert.equal(claims.length, 3)
+      assert.equal(browsers.length, 2)
+      assert.equal(launchOptions.length, 2)
+      assert.equal(launchOptions[1].headless, false)
+      assert.notEqual(claims[1].claim_token, claims[2].claim_token)
+    },
+  },
+  "manual-only-retry": {
+    manualOnly: true,
+    sdk: { mode: "silent" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async during(context) { await clickManualRetry(context, 1) },
+    async assert({ result, claims, prepares, browsers, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 2)
+      assert.equal(browsers.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(launchOptions[0].headless, false)
+      assert.notEqual(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "manual-only-expired-limit": {
+    manualOnly: true,
+    sdk: { mode: "silent" },
+    claim() { return { payload: { code: 1000207, message: "claim token expired" } } },
+    rejected({ error, claims, prepares, launchOptions }) {
+      assert.equal(error.code, 1000207)
+      assert.equal(error.captchaRejected, true)
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 2)
+      assert.equal(launchOptions.length, 1)
+    },
+  },
+  "manual-startup-retry": {
+    manualOnly: true,
+    cookieFailures: 1,
+    sdk: { mode: "silent" },
+    async assert({ result, claims, prepares, browsers, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+      assert.equal(browsers.length, 2)
+      assert.equal(launchOptions.length, 2)
+      assert.ok(launchOptions.every((options) => options.headless === false))
     },
   },
   "manual-closed": {

@@ -61,6 +61,8 @@ The browser smoke test uses an existing Edge installation on Windows and Chrome 
 
 `playwright-core` is installed with the package and drives an existing Edge or Chrome installation; no browser binary is downloaded. Windows defaults to headless Edge, other platforms to Chrome. Optional environment variables:
 
+The card's **Verify & claim daily credits** action opens the plugin's small verification window directly; it does not merely open Raccoon's website and does not run the automatic slider first. If the official SDK reports a rejected verification, the same window stays open and shows **Retry verification**. Each retry prepares a fresh claim token and reinitializes the official CAPTCHA in that window. Only success, closing the window, the overall timeout, or a non-retryable error ends the manual session. Consecutive expired-token responses are limited to one re-prepare, just as in the automatic flow. A startup failure after the manual browser process launches but before its page is ready gets one bounded retry after one second; later CAPTCHA/network/business errors do not use that startup retry. An explicit card click bypasses automatic backoff/circuit admission but still uses the single global browser queue.
+
 - `RACCOON_AUTO_CLAIM=0`: disable automatic claiming and retain the manual card action.
 - `RACCOON_MANUAL_CLAIM=0`: do not open the single small user-verification window after an explicit CAPTCHA rejection.
 - `RACCOON_HEADLESS=0`: show the claim browser for diagnostics.
@@ -151,6 +153,8 @@ kupa小浣熊（SenseTime Raccoon / `xiaohuanxiong.com`）OpenCode & Magpie 提�
 ### 自动领取运行环境
 
 包内安装 `playwright-core`，直接驱动现有 Edge 或 Chrome，不下载浏览器。Windows 默认无头 Edge，其他平台默认 Chrome。可选环境变量：`RACCOON_AUTO_CLAIM=0` 关闭自动领取；`RACCOON_MANUAL_CLAIM=0` 关闭验证码明确拒绝后的单账号小窗；`RACCOON_HEADLESS=0` 显示浏览器；`RACCOON_BROWSER_CHANNEL=chrome` 或 `RACCOON_BROWSER_EXECUTABLE_PATH` 指定浏览器；`RACCOON_PLAYWRIGHT_MODULE` 指定其他 Playwright 模块；`RACCOON_CLAIM_ORIGIN` 指定领取站点（实测默认 `https://xiaohuanxiong.com`）；`RACCOON_MAIN_SITE_URL` / `RACCOON_FALLBACK_SITE_URL` 覆盖 API 双域配置。
+
+卡片上的「手动验证领取」按钮会直接打开插件验证小窗，不再只是打开小浣熊官网，也不会先执行一次自动滑块。官方 SDK 返回验证失败时，小窗保持打开并显示「重试验证」；每次点击都会在同一窗口重新 `prepare`、取得新的 claim token 并初始化官方验证码。只有领取成功、用户关闭、总等待超时或非重试型错误才结束手动会话；连续过期码最多重新准备一次，与自动流程一致。手动浏览器进程已启动但页面尚未就绪时发生初始化失败，会等待 1 秒后有界重试一次；进入页面后的验证码、网络和业务错误不会使用这个启动重试。用户主动点击按钮可绕过自动退避/熔断准入，但仍进入全局单浏览器串行队列。
 
 ### 思考强度
 
