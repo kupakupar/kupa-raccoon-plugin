@@ -5,10 +5,17 @@ export const chromium = {
   async launch(options) {
     const modulePath = process.env.RACCOON_TEST_PLAYWRIGHT_MODULE || "playwright-core"
     const { chromium: realChromium } = await import(isAbsolute(modulePath) ? pathToFileURL(modulePath).href : modulePath)
-    const browser = await realChromium.launch(options)
+    globalThis.__raccoonClaimFixtureLaunchOptions ||= []
+    globalThis.__raccoonClaimFixtureLaunchOptions.push({ ...options, args: [...(options.args || [])] })
+    const launchOptions = process.env.RACCOON_TEST_FORCE_HEADLESS === "1" ? { ...options, headless: true } : options
+    const browser = await realChromium.launch(launchOptions)
     globalThis.__raccoonClaimFixtureBrowser = browser
+    globalThis.__raccoonClaimFixtureBrowsers ||= []
+    globalThis.__raccoonClaimFixtureBrowsers.push(browser)
     const newContext = browser.newContext.bind(browser)
     browser.newContext = async (contextOptions) => {
+      globalThis.__raccoonClaimFixtureContextOptions ||= []
+      globalThis.__raccoonClaimFixtureContextOptions.push({ ...contextOptions })
       const context = await newContext(contextOptions)
       await context.addInitScript({ content: globalThis.__raccoonClaimFixtureSdk })
       return context
@@ -17,7 +24,15 @@ export const chromium = {
   },
 }
 
-export function fakeCaptchaSdk({ mode = "silent", error = false, neverReady = false, close = false, abort = false } = {}) {
+export function fakeCaptchaSdk({
+  mode = "silent",
+  error = false,
+  neverReady = false,
+  close = false,
+  abort = false,
+  manualClose = false,
+  manualNoResponse = false,
+} = {}) {
   return `window.initAliyunCaptcha = async (config) => {
     if (${JSON.stringify(error)}) {
       config.onError({ message: "fixture SDK initialization failure" })
@@ -39,6 +54,12 @@ export function fakeCaptchaSdk({ mode = "silent", error = false, neverReady = fa
       config.onBizResultCallback(result.bizResult)
     }
     button.onclick = async () => {
+      const manual = window.innerWidth <= 500
+      if (manual && ${JSON.stringify(manualClose)}) {
+        config.onClose("userDismiss")
+        return
+      }
+      if (manual && ${JSON.stringify(manualNoResponse)}) return
       if (${JSON.stringify(close)}) {
         config.onClose("userDismiss")
         return

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, resultFromClaim, runPreparedClaim } from "./claim-worker.mjs"
+import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
@@ -135,6 +135,95 @@ test("waits at least two seconds after CAPTCHA initialization before clicking", 
     "settleBusinessCallback",
     "dispose",
   ])
+})
+
+test("manual CAPTCHA waits for the user without dragging the slider", async () => {
+  const calls = []
+  const events = {
+    async beginAttempt() { calls.push("beginAttempt") },
+    async next(options) {
+      calls.push(["next", options])
+      return { kind: "response", status: 200, payload: { code: 0, data: { status: "claimed" } } }
+    },
+    async settleBusinessCallback() { calls.push("settleBusinessCallback") },
+    dispose() { calls.push("dispose") },
+  }
+  const page = {
+    async evaluate() { calls.push("manualInstructions") },
+    locator(selector) {
+      return { async click() { calls.push(`click:${selector}`) } }
+    },
+  }
+  const result = await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+    async initialize() { calls.push("initialize") },
+    async wait(milliseconds) { calls.push(`wait:${milliseconds}`) },
+    random: () => 0,
+    createAttemptQueue: () => events,
+    manual: true,
+    manualTimeoutMs: 1234,
+  })
+  expect(result.outcome).toBe("claimed")
+  expect(calls).toEqual([
+    "initialize",
+    "manualInstructions",
+    "wait:2000",
+    "beginAttempt",
+    "click:#raccoon-protocol-captcha-button",
+    ["next", { timeout: 1234 }],
+    "settleBusinessCallback",
+    "dispose",
+  ])
+})
+
+test("a silent CAPTCHA rejection keeps its vendor code instead of waiting for a missing slider", async () => {
+  const events = {
+    async beginAttempt() {},
+    async next() {
+      return { kind: "response", status: 200, payload: { code: 1000201, message: "验证失败，请重新验证" } }
+    },
+    dispose() {},
+  }
+  const page = {
+    locator(selector) {
+      if (selector === "#aliyunCaptcha-sliding-slider") return { async isVisible() { return false } }
+      return { async click() {} }
+    },
+  }
+  try {
+    await runPreparedClaim(page, "synthetic-access", { claim_token: "synthetic-claim" }, {
+      async initialize() {},
+      async wait() {},
+      createAttemptQueue: () => events,
+    })
+    throw new Error("expected rejection")
+  } catch (error) {
+    expect(error.code).toBe(1000201)
+    expect(shouldOfferManualClaim(error)).toBe(true)
+  }
+})
+
+test("manual fallback is limited to explicit CAPTCHA rejection", () => {
+  expect(shouldOfferManualClaim(Object.assign(new Error("rejected"), { code: 1000201 }))).toBe(true)
+  expect(shouldOfferManualClaim(Object.assign(new Error("rejected"), { code: "CAPTCHA_CLIENT_REJECTED" }))).toBe(true)
+  expect(shouldOfferManualClaim(new Error("阿里云验证码未接受滑块验证"))).toBe(true)
+  for (const error of [
+    Object.assign(new Error("no response"), { code: "CAPTCHA_NO_RESPONSE" }),
+    Object.assign(new Error("SDK"), { code: "CAPTCHA_SDK_ERROR" }),
+    Object.assign(new Error("closed"), { code: "CAPTCHA_CLOSED" }),
+    new Error("net::ERR_CONNECTION_TIMED_OUT"),
+  ]) {
+    expect(shouldOfferManualClaim(error)).toBe(false)
+  }
+})
+
+test("manual CAPTCHA errors are marked even when the original error is frozen", () => {
+  const mutable = Object.assign(new Error("closed"), { code: "CAPTCHA_CLOSED" })
+  expect(markCaptchaRejected(mutable)).toBe(mutable)
+  expect(mutable.captchaRejected).toBe(true)
+  const frozen = Object.freeze(Object.assign(new Error("no response"), { code: "CAPTCHA_NO_RESPONSE", status: 504 }))
+  const wrapped = markCaptchaRejected(frozen)
+  expect(wrapped).not.toBe(frozen)
+  expect(wrapped).toMatchObject({ code: "CAPTCHA_NO_RESPONSE", status: 504, captchaRejected: true, cause: frozen })
 })
 
 test("outer failure diagnostics retain the slider attempts", async () => {

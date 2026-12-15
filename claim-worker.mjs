@@ -74,6 +74,27 @@ export function resultFromClaim(payload, status) {
   throw publicError(payload, `HTTP ${status}`, status)
 }
 
+export function shouldOfferManualClaim(error) {
+  return Number(error?.code) === 1000201 || error?.code === "CAPTCHA_CLIENT_REJECTED" ||
+    /阿里云验证码未接受滑块验证/.test(String(error?.message || ""))
+}
+
+export function markCaptchaRejected(error) {
+  if (error && (typeof error === "object" || typeof error === "function")) {
+    try {
+      error.captchaRejected = true
+      return error
+    } catch {}
+  }
+  const wrapped = new Error(String(error?.message || error || "手动验证码失败"))
+  for (const key of ["code", "bizCode", "status", "signIn", "captchaAttempts"]) {
+    if (error?.[key] !== undefined) wrapped[key] = error[key]
+  }
+  wrapped.captchaRejected = true
+  wrapped.cause = error
+  return wrapped
+}
+
 function isDailyClaimResponse(response) {
   return new URL(response.url()).pathname === CLAIM_PATH && response.request().method() === "POST"
 }
@@ -456,16 +477,37 @@ export async function runPreparedClaim(page, access, prepared, {
   wait = (milliseconds) => page.waitForTimeout(milliseconds),
   random = Math.random,
   createAttemptQueue = (value) => new ClaimAttemptQueue(value),
+  manual = false,
+  manualTimeoutMs = 10 * 60_000,
 } = {}) {
   const events = createAttemptQueue(page)
   try {
     await initialize(page, access, prepared.claim_token)
+    if (manual) {
+      await page.evaluate(() => {
+        document.title = "小浣熊手动安全验证"
+        const button = document.getElementById("raccoon-protocol-captcha-button")
+        if (button) {
+          button.textContent = "点击进行安全验证"
+          button.style.top = "76px"
+          button.style.padding = "10px 16px"
+        }
+        if (!document.getElementById("raccoon-manual-claim-notice")) {
+          const notice = document.createElement("div")
+          notice.id = "raccoon-manual-claim-notice"
+          notice.textContent = "请手动完成安全验证；成功后此窗口会自动关闭。"
+          notice.style.cssText = "position:fixed;left:12px;right:12px;top:12px;z-index:10001;padding:12px 14px;background:#172033;color:#fff;border-radius:8px;font:14px/1.5 sans-serif;box-shadow:0 4px 18px #0004"
+          document.body.append(notice)
+        }
+      })
+    }
     await wait(2_000 + Math.floor(random() * 500))
     await events.beginAttempt()
     await page.locator("#raccoon-protocol-captcha-button").click()
+    const timeout = manual ? Math.min(30 * 60_000, Math.max(1, Number(manualTimeoutMs) || 10 * 60_000)) : 25_000
     const first = await events.next({
-      timeout: 25_000,
-      slider: page.locator("#aliyunCaptcha-sliding-slider"),
+      timeout,
+      ...(manual ? {} : { slider: page.locator("#aliyunCaptcha-sliding-slider") }),
     })
     if (first.kind === "response") {
       if (Number(first.payload?.code) === 0 || Number(first.payload?.code) === 1000204) {
@@ -473,15 +515,21 @@ export async function runPreparedClaim(page, access, prepared, {
         await events.settleBusinessCallback()
         return result
       }
-      if (Number(first.payload?.code) !== 1000201) throw publicError(first.payload, `HTTP ${first.status}`, first.status)
+      if (!manual && Number(first.payload?.code) === 1000201) {
+        const sliderVisible = await page.locator("#aliyunCaptcha-sliding-slider").isVisible().catch(() => false)
+        if (!sliderVisible) throw publicError(first.payload, `HTTP ${first.status}`, first.status)
+      } else if (manual || Number(first.payload?.code) !== 1000201) {
+        throw publicError(first.payload, `HTTP ${first.status}`, first.status)
+      }
     }
+    if (manual) throw new Error("手动验证码未返回领取结果")
     return await dragSlider(page, events)
   } finally {
     events.dispose()
   }
 }
 
-export async function claimDailyPoints({
+async function claimDailyPointsOnce({
   access,
   refresh = "",
   headless = process.env.RACCOON_HEADLESS !== "0",
@@ -489,6 +537,8 @@ export async function claimDailyPoints({
   origin = process.env.RACCOON_CLAIM_ORIGIN || process.env.RACCOON_ORIGIN || "https://xiaohuanxiong.com",
   playwrightModule = process.env.RACCOON_PLAYWRIGHT_MODULE || "playwright-core",
   executablePath = process.env.RACCOON_BROWSER_EXECUTABLE_PATH || "",
+  manual = false,
+  manualTimeoutMs = 10 * 60_000,
 } = {}) {
   const token = String(access || "").trim().replace(/^Bearer\s+/i, "")
   if (!token) throw new Error("缺少小浣熊 access token")
@@ -514,7 +564,10 @@ export async function claimDailyPoints({
     ...(channel ? { channel } : {}),
     ...(executablePath ? { executablePath } : {}),
     headless,
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: [
+      "--disable-blink-features=AutomationControlled",
+      ...(manual ? ["--window-size=480,760"] : []),
+    ],
   })
   try {
     const probe = await browser.newPage()
@@ -524,7 +577,7 @@ export async function claimDailyPoints({
     const context = await browser.newContext({
       locale: "zh-CN",
       timezoneId: "Asia/Shanghai",
-      viewport: { width: 1280, height: 720 },
+      viewport: manual ? { width: 420, height: 640 } : { width: 1280, height: 720 },
       ...(userAgent ? { userAgent } : {}),
     })
     const cookies = [
@@ -555,7 +608,7 @@ export async function claimDailyPoints({
       if (prepared.outcome === "done") return prepared
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          return await runPreparedClaim(page, token, prepared)
+          return await runPreparedClaim(page, token, prepared, { manual, manualTimeoutMs })
         } catch (error) {
           await debugFailure(page, error, [])
           if (attempt === 0 && EXPIRED_CLAIM_CODES.has(Number(error.code))) {
@@ -573,6 +626,20 @@ export async function claimDailyPoints({
     }
   } finally {
     await browser.close()
+  }
+}
+
+export async function claimDailyPoints(options = {}) {
+  const manualFallback = options.manualFallback ?? process.env.RACCOON_MANUAL_CLAIM !== "0"
+  try {
+    return await claimDailyPointsOnce({ ...options, manual: false })
+  } catch (error) {
+    if (!manualFallback || !shouldOfferManualClaim(error)) throw error
+    try {
+      return await claimDailyPointsOnce({ ...options, manual: true, manualFallback: false, headless: false })
+    } catch (manualError) {
+      throw markCaptchaRejected(manualError)
+    }
   }
 }
 

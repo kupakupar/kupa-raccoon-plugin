@@ -10,6 +10,7 @@ const fixtureModule = fileURLToPath(new URL("./claim-worker.fixture.mjs", import
 const executablePath = process.env.RACCOON_TEST_BROWSER_EXECUTABLE_PATH
 const channel = process.env.RACCOON_TEST_BROWSER_CHANNEL || (executablePath ? "" : process.platform === "win32" ? "msedge" : "chrome")
 process.env.RACCOON_TEST_PLAYWRIGHT_MODULE ||= fileURLToPath(new URL("./node_modules/playwright-core/index.mjs", import.meta.url))
+process.env.RACCOON_TEST_FORCE_HEADLESS = "1"
 
 function readBody(request) {
   return new Promise((resolveBody, reject) => {
@@ -78,10 +79,16 @@ async function runScenario(name, scenario) {
   const origin = `http://127.0.0.1:${address.port}`
   globalThis.__raccoonClaimFixtureSdk = fakeCaptchaSdk(scenario.sdk)
   let browser = globalThis.__raccoonClaimFixtureBrowser
+  globalThis.__raccoonClaimFixtureBrowsers ||= []
+  globalThis.__raccoonClaimFixtureLaunchOptions ||= []
+  globalThis.__raccoonClaimFixtureContextOptions ||= []
+  const browsers = globalThis.__raccoonClaimFixtureBrowsers
+  const launchOptions = globalThis.__raccoonClaimFixtureLaunchOptions
+  const contextOptions = globalThis.__raccoonClaimFixtureContextOptions
   const idle = []
   const deadline = setTimeout(() => {
     server.closeAllConnections()
-    ;(globalThis.__raccoonClaimFixtureBrowser || browser)?.close().catch(() => {})
+    for (const candidate of browsers) candidate.close().catch(() => {})
   }, 45_000)
   try {
     const result = await claimDailyPoints({
@@ -92,39 +99,49 @@ async function runScenario(name, scenario) {
       executablePath,
       origin,
       playwrightModule: fixtureModule,
+      manualFallback: scenario.manualFallback,
+      manualTimeoutMs: scenario.manualTimeoutMs,
     })
     browser = globalThis.__raccoonClaimFixtureBrowser
-    await scenario.assert({ result, claims, prepares, browser })
+    await scenario.assert({ result, claims, prepares, browser, browsers, launchOptions, contextOptions })
     return { name, ok: true, prepares: prepares.length, claims: claims.length }
   } catch (error) {
     browser = browser || globalThis.__raccoonClaimFixtureBrowser
     if (scenario.rejected) {
-      await scenario.rejected({ error, claims, prepares, browser })
+      await scenario.rejected({ error, claims, prepares, browser, browsers, launchOptions, contextOptions })
       return { name, ok: true, rejected: error.code || error.message, prepares: prepares.length, claims: claims.length }
     }
-    throw new Error(`${name}: ${error.stack || error}`)
+    throw new Error(`${name}: ${error.stack || error}\nclaims=${claims.length} prepares=${prepares.length} launches=${launchOptions.length}`)
   } finally {
     clearTimeout(deadline)
     browser = browser || globalThis.__raccoonClaimFixtureBrowser
-    for (const page of browser?.contexts().flatMap((context) => context.pages()) || []) {
-      idle.push({
-        request: page.listenerCount("request"),
-        response: page.listenerCount("response"),
-        failed: page.listenerCount("requestfailed"),
-      })
+    for (const candidate of browsers) {
+      for (const page of candidate.contexts().flatMap((context) => context.pages()) || []) {
+        idle.push({
+          request: page.listenerCount("request"),
+          response: page.listenerCount("response"),
+          failed: page.listenerCount("requestfailed"),
+        })
+      }
     }
     assert.ok(idle.every((counts) => counts.request === 0 && counts.response === 0 && counts.failed === 0), JSON.stringify(idle))
     assert.ok(browser, `${name}: no browser object was retained`)
-    await browser?.close().catch(() => {})
-    assert.equal(browser.listenerCount("disconnected"), 0, `${name}: browser close listeners leaked`)
+    for (const candidate of browsers) {
+      await candidate.close().catch(() => {})
+      assert.equal(candidate.listenerCount("disconnected"), 0, `${name}: browser close listeners leaked`)
+    }
     server.closeAllConnections()
     await new Promise((resolveClose) => server.close(resolveClose))
     delete globalThis.__raccoonClaimFixtureSdk
     delete globalThis.__raccoonClaimFixtureBrowser
+    delete globalThis.__raccoonClaimFixtureBrowsers
+    delete globalThis.__raccoonClaimFixtureLaunchOptions
+    delete globalThis.__raccoonClaimFixtureContextOptions
   }
 }
 
 const claimed = { code: 0, data: { status: "claimed", granted_points: 300, available_points: 400 } }
+const captchaRejected = { code: 1000201, message: "验证失败，请重新验证" }
 const scenarios = {
   "waf-setting-info": {
     wafSettingInfo: true,
@@ -159,10 +176,11 @@ const scenarios = {
   "expired-limit": {
     sdk: { mode: "silent" },
     claim() { return { payload: { code: 1000207, message: "claim token expired" } } },
-    rejected({ error, claims, prepares }) {
+    rejected({ error, claims, prepares, launchOptions }) {
       assert.equal(error.code, 1000207)
       assert.equal(prepares.length, 2)
       assert.equal(claims.length, 2)
+      assert.equal(launchOptions.length, 1)
     },
   },
   slider: {
@@ -174,16 +192,18 @@ const scenarios = {
   },
   "sdk-error": {
     sdk: { mode: "silent", error: true },
-    rejected({ error, claims }) {
+    rejected({ error, claims, launchOptions }) {
       assert.equal(error.code, "CAPTCHA_SDK_ERROR")
       assert.equal(claims.length, 0)
+      assert.equal(launchOptions.length, 1)
     },
   },
   closed: {
     sdk: { mode: "silent", close: true },
-    rejected({ error, claims }) {
+    rejected({ error, claims, launchOptions }) {
       assert.equal(error.code, "CAPTCHA_CLOSED")
       assert.equal(claims.length, 0)
+      assert.equal(launchOptions.length, 1)
     },
   },
   network: {
@@ -192,16 +212,76 @@ const scenarios = {
       request.socket.destroy()
       return "handled"
     },
-    rejected({ error, claims }) {
+    rejected({ error, claims, launchOptions }) {
       assert.match(error.message, /^(?:每日积分领取请求失败|阿里云验证码领取请求失败)/)
       assert.ok(claims.length <= 2)
+      assert.equal(launchOptions.length, 1)
     },
   },
   abort: {
     sdk: { mode: "silent", abort: true },
-    rejected({ error, claims }) {
+    rejected({ error, claims, launchOptions }) {
       assert.equal(error.code, "CAPTCHA_REQUEST_ERROR")
       assert.equal(claims.length, 0)
+      assert.equal(launchOptions.length, 1)
+    },
+  },
+  "manual-success": {
+    sdk: { mode: "silent" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions, contextOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(result.captchaRejected, undefined)
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 2)
+      assert.equal(launchOptions.length, 2)
+      assert.equal(launchOptions[0].headless, true)
+      assert.equal(launchOptions[1].headless, false)
+      assert.ok(launchOptions[1].args.includes("--window-size=480,760"))
+      assert.deepEqual(contextOptions.at(-1).viewport, { width: 420, height: 640 })
+    },
+  },
+  "manual-closed": {
+    sdk: { mode: "silent", manualClose: true },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    rejected({ error, claims, prepares, launchOptions }) {
+      assert.equal(error.code, "CAPTCHA_CLOSED")
+      assert.equal(error.captchaRejected, true)
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 1)
+      assert.equal(launchOptions.length, 2)
+    },
+  },
+  "manual-timeout": {
+    sdk: { mode: "silent", manualNoResponse: true },
+    manualTimeoutMs: 50,
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    rejected({ error, claims, prepares, launchOptions }) {
+      assert.equal(error.code, "CAPTCHA_NO_RESPONSE")
+      assert.equal(error.captchaRejected, true)
+      assert.equal(prepares.length, 2)
+      assert.equal(claims.length, 1)
+      assert.equal(launchOptions.length, 2)
+    },
+  },
+  "manual-disabled": {
+    sdk: { mode: "silent" },
+    manualFallback: false,
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    rejected({ error, claims, prepares, launchOptions }) {
+      assert.equal(error.code, 1000201)
+      assert.equal(error.captchaRejected, undefined)
+      assert.equal(prepares.length, 1)
+      assert.equal(claims.length, 1)
+      assert.equal(launchOptions.length, 1)
     },
   },
 }

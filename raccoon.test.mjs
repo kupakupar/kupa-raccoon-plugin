@@ -3917,6 +3917,27 @@ test("concurrent production-style claims open the global circuit before a fourth
   expect(runnerCalls).toBe(3)
 })
 
+test("closing a manual fallback window still records the original CAPTCHA rejection", async () => {
+  let runnerCalls = 0
+  const runner = async () => {
+    runnerCalls += 1
+    const error = new Error("阿里云验证码已关闭：用户关闭")
+    error.code = "CAPTCHA_CLOSED"
+    error.captchaRejected = true
+    throw error
+  }
+  const auth = (index) => ({
+    access: fakeJwt({ iss: `7430${index}`, exp: Math.floor(Date.now() / 1000) + 3600 }),
+  })
+  const results = await Promise.all(Array.from({ length: 4 }, (_, index) =>
+    _internal.runDailyClaim(auth(index), runner, { forceSerial: true }).catch((error) => error),
+  ))
+  expect(runnerCalls).toBe(3)
+  expect(results.slice(0, 3).every((error) => error.code === "CAPTCHA_CLOSED")).toBe(true)
+  expect(results[3]).toMatchObject({ outcome: "backoff", kind: "circuit" })
+  expect(_internal.claimCircuit.accounts.size).toBe(3)
+})
+
 test("manual additional terms stop automatic retry instead of scheduling another CAPTCHA", async () => {
   delete process.env.RACCOON_AUTO_CLAIM
   raccoon2211Server({ claim: claimable(), bills: () => [] })

@@ -1978,7 +1978,7 @@ async function runDailyClaim(a, runner, { forceSerial = false } = {}) {
     } catch (error) {
       if (error?.status === 401 || error?.signIn === "expired") throw error
       const reason = String(error?.message ?? error ?? "")
-      const captchaRejected = Number(error?.code) === 1000201 || /验证失败，请重新验证|阿里云验证码未接受滑块验证|captcha_invalid/i.test(reason)
+      const captchaRejected = error?.captchaRejected === true || Number(error?.code) === 1000201 || /验证失败，请重新验证|阿里云验证码未接受滑块验证|captcha_invalid/i.test(reason)
       const retryAt = scheduleClaimRetry(key, { captchaRejected })
       if (error && (typeof error === "object" || typeof error === "function")) {
         try { error.claimRetryAt = retryAt } catch {}
