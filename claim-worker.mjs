@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
-import { playwrightProxy, proxyFetch } from "./account-proxy.mjs"
+import { playwrightProxy, proxyFetch, startBrowserProxyRelay } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
@@ -760,7 +760,20 @@ async function claimDailyPointsOnce({
   }
 
   const { chromium } = await importPlaywright(playwrightModule)
-  const browser = await chromium.launch(claimBrowserLaunchOptions({ channel, executablePath, headless, manual, proxy }))
+  const relay = proxy?.mode === "socks5" ? await startBrowserProxyRelay(proxy) : null
+  let browser
+  try {
+    browser = await chromium.launch(claimBrowserLaunchOptions({
+      channel,
+      executablePath,
+      headless,
+      manual,
+      proxy: relay ? { server: relay.server } : proxy,
+    }))
+  } catch (error) {
+    await relay?.close()
+    throw error
+  }
   let browserPageReady = false
   try {
     const probe = await browser.newPage()
@@ -826,6 +839,7 @@ async function claimDailyPointsOnce({
     throw error
   } finally {
     await browser.close()
+    await relay?.close()
   }
 }
 
