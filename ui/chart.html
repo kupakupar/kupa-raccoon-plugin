@@ -4,47 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>kupa小浣熊 · 积分趋势</title>
-  <style>
-    :root { color-scheme: dark; --bg:#17181c; --fg:#ececf1; --muted:#92939e; --line:#303139; --accent:#8b8cf9; --green:#68c49b; --red:#ed929d; --orange:#efb16b; }
-    :root[data-theme="light"] { color-scheme:light; --bg:#fff; --fg:#24242a; --muted:#71717b; --line:#dedee5; --accent:#625ee4; }
-    * { box-sizing:border-box; }
-    body { margin:0; padding:20px 24px 30px; background:var(--bg); color:var(--fg); font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
-    #app { max-width:1240px; margin:0 auto; }
-    h1,h2,p { margin:0; } h1 { font-size:21px; font-weight:650; } h2 { font-size:15px; font-weight:600; }
-    .muted,.small { color:var(--muted); } .small { font-size:11px; }
-    .dashboard-head,.section-head { display:flex; align-items:center; justify-content:space-between; gap:14px; }
-    .dashboard-head { margin-bottom:18px; } .title-block p { margin-top:3px; }
-    select { max-width:240px; padding:7px 9px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; }
-    .metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:14px; }
-    .metric,.card { border:1px solid var(--line); border-radius:10px; background:var(--magpie-pane,#202127); }
-    .metric { display:flex; min-height:105px; flex-direction:column; gap:4px; padding:14px 16px; }
-    .metric-label,.metric-detail { color:var(--muted); font-size:12px; } .metric-value { font-size:23px; font-weight:650; font-variant-numeric:tabular-nums; }
-    .metric-detail { margin-top:auto; font-size:11px; } .metric.ok .metric-value { color:var(--green); }
-    .notice { margin:0 0 14px; padding:9px 12px; border:1px solid var(--line); border-radius:8px; color:var(--muted); }
-    .card { margin-bottom:14px; padding:16px; } .section-head { margin-bottom:8px; }
-    svg { display:block; width:100%; overflow:visible; }
-    .balance-chart { height:230px; } .daily-chart { height:240px; margin-top:6px; }
-    .grid { stroke:var(--line); stroke-width:.6; vector-effect:non-scaling-stroke; }
-    .actual { fill:none; stroke:var(--accent); stroke-width:1.8; vector-effect:non-scaling-stroke; }
-    .area { fill:var(--accent); opacity:.08; }
-    .fit { stroke:var(--accent); stroke-width:1; stroke-dasharray:4 3; opacity:.65; vector-effect:non-scaling-stroke; }
-    .axis { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; }
-    .axis-label,.day-label { fill:var(--muted); font-size:10px; }
-    .spend-bar { fill:var(--accent); } .spend-bar.partial { opacity:.38; } .grant-dot { fill:var(--green); }
-    .balance-estimates { display:flex; flex-wrap:wrap; gap:7px 20px; margin-top:12px; padding-top:10px; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }
-    .checkins { width:100%; border-collapse:collapse; font-size:12px; }
-    .checkins th,.checkins td { padding:7px 9px; border-bottom:1px solid var(--line); text-align:left; white-space:nowrap; }
-    .checkins th { color:var(--muted); font-weight:500; } .checkins tr:last-child td { border-bottom:0; }
-    .checkin-scroll { max-height:520px; overflow:auto; }
-    .checkins thead { position:sticky; top:0; z-index:1; background:var(--magpie-pane,#202127); }
-    .account-name { max-width:220px; overflow:hidden; text-overflow:ellipsis; }
-    .status.claimed { color:var(--green); } .status.failed { color:var(--red); } .status.pending { color:var(--orange); }
-    .empty { padding:28px 0; text-align:center; color:var(--muted); }
-    .error { color:#e78591; white-space:pre-wrap; }
-    @media (max-width:760px) { body { padding:14px; } .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } .checkins { display:block; overflow-x:auto; } }
-    @media (max-width:420px) { .dashboard-head { align-items:flex-start; flex-direction:column; } .metric { padding:10px; } .metric-value { font-size:19px; } }
-  </style>
+  <link rel="stylesheet" href="chart.css">
   <script src="chart.js" defer></script>
 </head>
-<body><main id="app"><div class="empty">正在读取积分历史…</div></main></body>
+<body><div id="trend-wrap"><main id="app"><div class="empty">正在读取积分历史…</div></main></div></body>
 </html>

@@ -4,9 +4,16 @@
 
 ## 已验证
 
-- `npx.cmd --yes bun@1.3.5 test .`：293 个测试、1348 个断言全部通过。
+- `npx.cmd --yes bun@1.3.5 test .`：293 个测试、1350 个断言全部通过。
 - `node claim-worker.browser.smoke.mjs`：27 个隔离浏览器场景全部通过。覆盖认证 HTTP 与认证 SOCKS5 代理下的完整领取、WAF 下继续领取、静默成功、滑块成功、首次 `1000201` 后延迟失败回调与延迟二次滑块、SDK 重初始化后的第二次滑块成功且无需插件刷新、旧滑块被隐藏后主动重建、客户端拒绝后点击刷新成功、过期重试、连续过期、SDK 初始化失败、关闭、断网、请求中止，以及手动小窗成功、同窗连续重试、按钮直开后的同窗重试、手动连续过期上限、启动故障有界重试、滑块关闭后重试、SDK 初始化失败与后续重新准备失败的连续重试、等待超时、禁用回退和默认不弹手动窗口。
-- `node points-page.browser.smoke.mjs`：3 个隔离场景通过，覆盖趋势 iframe、真实 Magpie 沙箱条件下的 Cliproxy 设置保存和原用量面板；密码留空保留、seed 不变、其他插件选项不丢失，密码和 seed 不回显。
+- `node points-page.browser.smoke.mjs`：3 个隔离场景通过，覆盖无 iframe 的单层直出趋势、Magpie 内联脚本哈希与沙箱条件下的 Cliproxy 设置保存和原用量面板；密码留空保留、seed 不变、其他插件选项不丢失，密码和 seed 不回显。
+
+## 0.2.25 宿主页面修复与少量线上核验
+
+- 桌面插件页不再创建嵌套 iframe；Magpie 的 `frame-src 'none'` 与 `connect-src 'none'` 下直接加载同源 `trend.js`、`chart.js`，CSS 在浏览器内联页由宿主合并为内联样式，不再触发「已阻止此内容」。测试还覆盖了 `data:` 脚本下刷新相对地址及账号筛选。
+- 后台串行检查 3 个账号，不开启全局批量签到：一个账号自动返回 `claimed`，领取后的 v2 收入账单新增 `daily_grant +300`，每日领取状态为 `claimed`；另两个分别在代理 TLS 建连和浏览器等待阶段失败，不记为成功。
+- 固定两个不同账号各发一个 `max_tokens=1` 的 `raccoon/sn-glm-5-4` 极小请求，均返回 HTTP 200、响应模型 ID 正确。两个固定账号的 UID 映射和不同 SID 已核对。
+- 线上出口证明仍为 `UNVERIFIED`：Magpie 同版本 Bun 使用这两个 UID 的 SID 分别查询 HTTP/HTTPS IP 回显服务时，均出现 `Socket is closed` 或 `socket hang up`。聊天成功及离线代理绑定测试不能替代目标服务实际看到的出口 IP 证明；没有为绕过失败而回退直连。
 
 ## 0.2.24 积分看板与出口调用
 

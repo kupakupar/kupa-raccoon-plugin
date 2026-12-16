@@ -1,6 +1,7 @@
 (() => {
   const app = document.getElementById("app");
-  const scriptBase = document.currentScript?.src || location.href;
+  const currentScript = document.currentScript?.src || "";
+  const scriptBase = currentScript.startsWith("data:") ? location.href : currentScript || location.href;
   const params = new URLSearchParams(location.search);
   const fixedAccount = params.get("account") || "";
   let account = fixedAccount, reading = false;

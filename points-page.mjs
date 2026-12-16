@@ -39,6 +39,11 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
       response.end(request.method === "HEAD" ? undefined : readFileSync(new URL("./ui/chart.js", import.meta.url)))
       return
     }
+    if (url.pathname === "/chart.css") {
+      response.writeHead(200, { ...pageHeaders, "Content-Type": "text/css; charset=utf-8" })
+      response.end(request.method === "HEAD" ? undefined : readFileSync(new URL("./ui/chart.css", import.meta.url)))
+      return
+    }
     if (url.pathname !== "/") {
       response.writeHead(404).end()
       return

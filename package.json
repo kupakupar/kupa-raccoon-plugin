@@ -1,6 +1,6 @@
 {
   "name": "kupa-raccoon-plugin",
-  "version": "0.2.24",
+  "version": "0.2.25",
   "description": "kupa小浣熊",
   "type": "module",
   "main": "./opencode.mjs",
@@ -23,6 +23,7 @@
     "ui/points-loader.js",
     "ui/chart.html",
     "ui/chart.js",
+    "ui/chart.css",
     "ui/panel.html",
     "ui/panel.js",
     "ui/raccoon.svg",
