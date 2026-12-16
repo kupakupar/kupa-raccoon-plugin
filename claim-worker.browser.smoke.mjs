@@ -238,7 +238,7 @@ const scenarios = {
         username: proxy.username,
         password: proxy.password,
       })
-      assert.match(proxy.username, /-sid-kr[0-9a-f]{20}-t-120$/)
+      assert.match(proxy.username, /-sid-[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz123456789]{8}-t-120$/)
       assert.ok(!launchOptions[0].proxy.server.includes(proxy.username))
       assert.ok(!launchOptions[0].proxy.server.includes(proxy.password))
       const expectedAuth = `Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}`

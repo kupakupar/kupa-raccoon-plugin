@@ -51,7 +51,7 @@ test("disabled proxy does not require account identity", () => {
 test("same UID keeps its SID across token renewal and reload", () => {
   const first = accountProxy({ uid: "uid-a", accountId: "same-name", access: "old-token" }, SETTINGS)
   const renewed = accountProxy({ uid: "uid-a", accountId: "same-name", access: "new-token" }, SETTINGS)
-  expect(first.sid).toMatch(/^kr[0-9a-f]{20}$/)
+  expect(first.sid).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz123456789]{8}$/)
   expect(renewed.sid).toBe(first.sid)
   expect(accountSessionId({ uid: "uid-a" }, SETTINGS)).toBe(first.sid)
 })

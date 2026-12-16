@@ -4,6 +4,7 @@ import https from "node:https"
 import { Readable } from "node:stream"
 
 const MODES = new Set(["off", "http", "socks5"])
+const CLIPROXY_SID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz123456789"
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 const SENSITIVE_HEADERS = ["authorization", "cookie", "proxy-authorization"]
 const agents = new Map()
@@ -74,7 +75,8 @@ export function accountSessionId(account, options = {}, env = process.env) {
   if (config.mode === "off") return ""
   const key = stableAccountKey(account)
   const seed = config.sessionSeed || `kupa-raccoon:${config.username}@${config.host}:${config.port}`
-  return `kr${createHmac("sha256", seed).update(key).digest("hex").slice(0, 20)}`
+  const digest = createHmac("sha256", seed).update(key).digest()
+  return Array.from(digest.subarray(0, 8), (byte) => CLIPROXY_SID_ALPHABET[byte % CLIPROXY_SID_ALPHABET.length]).join("")
 }
 
 export function accountProxy(account, options = {}, env = process.env) {
