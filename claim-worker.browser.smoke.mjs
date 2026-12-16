@@ -221,6 +221,41 @@ const scenarios = {
       assert.equal(claims.length, 1)
     },
   },
+  "rejected-then-delayed-slider": {
+    sdk: { mode: "rejected-slider" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-retry-after-sdk-reinit": {
+    sdk: { mode: "slider-retry" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-client-rejected-then-refresh": {
+    sdk: { mode: "slider-client-retry" },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 1)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+    },
+  },
   "sdk-error": {
     sdk: { mode: "silent", error: true },
     rejected({ error, claims, launchOptions }) {
