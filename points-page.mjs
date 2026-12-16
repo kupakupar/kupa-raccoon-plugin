@@ -12,7 +12,7 @@ const pageHeaders = {
   "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
 }
 
-export async function startPointsPage({ port, file, hostFile = "", host = "127.0.0.1" } = {}) {
+export async function startPointsPage({ port, file, hostFile = "", host = "127.0.0.1", overview = () => ({}) } = {}) {
   const read = createBalanceTrendReader(file, { hostFile })
   const server = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1")
@@ -24,12 +24,12 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
     if (url.pathname === "/api/trend" || url.pathname === "/trend.json") {
       const account = String(url.searchParams.get("account") || "").slice(0, 256)
       response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" })
-      response.end(request.method === "HEAD" ? undefined : JSON.stringify(read({ account })))
+      response.end(request.method === "HEAD" ? undefined : JSON.stringify({ ...read({ account }), ...overview({ account }) }))
       return
     }
     if (url.pathname === "/trend.js") {
       const account = String(url.searchParams.get("account") || "").slice(0, 256)
-      const trend = JSON.stringify(read({ account })).replace(/</g, "\\u003c")
+      const trend = JSON.stringify({ ...read({ account }), ...overview({ account }) }).replace(/</g, "\\u003c")
       response.writeHead(200, { ...pageHeaders, "Content-Type": "text/javascript; charset=utf-8" })
       response.end(request.method === "HEAD" ? undefined : `globalThis.__raccoonTrend=${trend};\n`)
       return
@@ -53,9 +53,9 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
   return server
 }
 
-export function writePointsPanelSnapshot(historyFile, output = fileURLToPath(new URL("./ui/trend.js", import.meta.url)), hostFile = "") {
+export function writePointsPanelSnapshot(historyFile, output = fileURLToPath(new URL("./ui/trend.js", import.meta.url)), hostFile = "", overview = () => ({})) {
   try {
-    const trend = createBalanceTrendReader(historyFile, { hostFile })()
+    const trend = { ...createBalanceTrendReader(historyFile, { hostFile })(), ...overview() }
     mkdirSync(dirname(output), { recursive: true })
     const temporary = join(dirname(output), `.trend-${process.pid}.js.tmp`)
     writeFileSync(temporary, `globalThis.__raccoonTrend=${JSON.stringify(trend).replace(/</g, "\\u003c")};\n`)

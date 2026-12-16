@@ -1,6 +1,6 @@
 {
   "name": "kupa-raccoon-plugin",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "description": "kupa小浣熊",
   "type": "module",
   "main": "./opencode.mjs",
@@ -11,9 +11,11 @@
     "account-proxy.mjs",
     "index.mjs",
     "claim-worker.mjs",
+    "daily-stats.mjs",
     "host-failover.mjs",
     "onboarding.mjs",
     "points-credit.mjs",
+    "points-dashboard.mjs",
     "points-page.mjs",
     "points-trend.mjs",
     "points-usage.mjs",
@@ -23,6 +25,7 @@
     "ui/chart.js",
     "ui/panel.html",
     "ui/panel.js",
+    "ui/raccoon.svg",
     "ui/trend.js",
     "opencode.mjs",
     "opencode2.mjs",
@@ -51,6 +54,7 @@
         "en": "Raccoon points trend"
       },
       "file": "ui/points.html",
+      "icon": "ui/raccoon.svg",
       "service": {
         "port": 34783,
         "option": "port"

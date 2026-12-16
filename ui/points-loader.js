@@ -115,6 +115,13 @@
     trend.src = target.href;
     byId("trend-wrap").hidden = false;
     status.hidden = true;
+    window.addEventListener("message", (event) => {
+      if (event.origin !== target.origin || event.source !== trend.contentWindow) return;
+      const height = Number(event.data?.height);
+      if (event.data?.type === "raccoon-points-height" && Number.isFinite(height)) {
+        trend.style.height = `${Math.max(600, Math.min(10000, Math.ceil(height)))}px`;
+      }
+    });
   } catch (error) {
     status.hidden = false;
     status.className = "error";

@@ -10,10 +10,25 @@ import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
 const directory = fileURLToPath(new URL("./ui/", import.meta.url))
 const temp = mkdtempSync(join(tmpdir(), "raccoon-page-browser-"))
 const historyFile = join(temp, "raccoon-points-history.json")
+const statsFile = join(temp, "raccoon-daily-stats.json")
+const { recordDailyStats } = await import("./daily-stats.mjs")
+const { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } = await import("./points-dashboard.mjs")
 const now = Date.now()
 writeFileSync(historyFile, JSON.stringify({
   "raccoon|demo": Array.from({ length: 4 }, (_, index) => ({ at: new Date(now - (3 - index) * 86_400_000).toISOString(), amount: 1000 - index * 100 })),
+  "raccoon|other": Array.from({ length: 4 }, (_, index) => ({ at: new Date(now - (3 - index) * 86_400_000).toISOString(), amount: 500 - index * 50 })),
 }))
+await recordDailyStats(statsFile, { uid: "demo" }, { now, complete: true, items: [
+  { bill_id: "day-1", created_at: new Date(now - 86_400_000).toISOString(), points: -12.5 },
+  { bill_id: "today-1", created_at: new Date(now - 3600_000).toISOString(), points: -25.25 },
+  { bill_id: "today-grant", created_at: new Date(now - 3600_000).toISOString(), points: 300, biz_type: "daily_grant" },
+] })
+const today = new Date(now + 8 * 3600_000).toISOString().slice(0, 10)
+const authFile = join(temp, "plugin-auth.json"), checkinFile = join(temp, "plugin-checkin.json"), settingsFile = join(temp, "settings.json")
+writeFileSync(authFile, JSON.stringify({ raccoon: { uid: "demo", access: "fixture-secret", cardName: "138****8000" }, "raccoon#other": { uid: "other", access: "fixture-secret2" } }))
+writeFileSync(checkinFile, JSON.stringify({ "raccoon|raccoon": { day: today, outcome: "claimed", at: new Date(now).toISOString() }, "raccoon|raccoon#other": { day: today, outcome: "failed", until: new Date(now + 1800_000).toISOString() } }))
+writeFileSync(settingsFile, JSON.stringify({ pluginCheckins: { raccoon: true }, checkinOff: [] }))
+const overview = ({ account = "", now: readNow = Date.now() } = {}) => ({ now: new Date(readNow).toISOString(), ...dailyBillSnapshot(statsFile, { account: resolveAccountUid(authFile, account), now: readNow }), checkin: readCheckinSummary({ authFile, checkinFile, settingsFile, account: resolveAccountUid(authFile, account), now: readNow }), autoClaim: true })
 let service
 let host
 let browser
@@ -21,9 +36,9 @@ const errors = []
 const policy = "sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'self' http://127.0.0.1:*; frame-ancestors 'self'"
 const contentTypes = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8" }
 try {
-  service = await startPointsPage({ port: 0, file: historyFile })
+  service = await startPointsPage({ port: 0, file: historyFile, overview })
   const servicePort = service.address().port
-  writePointsPanelSnapshot(historyFile, join(directory, "trend.js"))
+  writePointsPanelSnapshot(historyFile, join(directory, "trend.js"), "", overview)
   host = createServer((request, response) => {
     const url = new URL(request.url || "/", "http://127.0.0.1")
     if (url.pathname === "/_magpie/bridge.js") {
@@ -49,10 +64,23 @@ try {
   await page.goto(`${base}/points.html`)
   const trend = page.frameLocator("#trend")
   await trend.locator('svg[aria-label="积分余额趋势"] path.actual').waitFor()
-  assert.equal(await trend.locator(".balance").textContent(), "700 积分")
-  assert.match(await trend.locator(".legend").textContent(), /约每天 100 积分/)
-  assert.match(await trend.locator('[data-chart-window="day"]').textContent(), /消耗 100 积分 · 占期初 12.5%/)
-  assert.match(await trend.locator('[data-chart-window="week"]').textContent(), /消耗 300 积分 · 占期初 30%/)
+  assert.equal(await trend.locator(".metric-value").first().textContent(), "1,050 积分")
+  assert.match(await trend.locator(".metrics").textContent(), /今日签到1 \/ 2/)
+  assert.match(await trend.locator(".metrics").textContent(), /今日真实消耗25.25 积分/)
+  assert.match(await trend.locator(".metrics").textContent(), /近 7 天消耗37.75 积分/)
+  assert.equal(await trend.locator("svg.daily-chart rect.spend-bar").count(), 30)
+  assert.equal(await trend.locator("svg.daily-chart circle.grant-dot").count(), 1)
+  assert.match(await trend.locator(".balance-estimates").textContent(), /占期初 12.5% · 2\/2 个账号/)
+  assert.match(await trend.locator(".balance-estimates").textContent(), /占期初 30% · 2\/2 个账号/)
+  assert.equal(await trend.locator("table.checkins tbody tr").count(), 2)
+  assert.match(await trend.locator("table.checkins").textContent(), /138\*\*\*\*8000/)
+  assert.doesNotMatch(await trend.locator("table.checkins").textContent(), /synthetic/)
+  await trend.getByRole("combobox", { name: "账号筛选" }).selectOption("demo")
+  await trend.locator(".metrics").filter({ hasText: "1 / 1" }).waitFor()
+  assert.equal(await trend.locator(".metric-value").first().textContent(), "700 积分")
+  assert.equal(await trend.locator("table.checkins tbody tr").count(), 1)
+  await trend.getByRole("combobox", { name: "账号筛选" }).selectOption("")
+  await trend.locator(".metrics").filter({ hasText: "1 / 2" }).waitFor()
   const path = await trend.locator("path.actual").getAttribute("d")
   assert.ok(path && !/NaN|Infinity/.test(path))
   await page.locator("summary").click()
@@ -84,13 +112,20 @@ try {
   assert.equal(savedAgain.proxy.sessionSeed, saved.proxy.sessionSeed)
   await page.goto(`${base}/panel.html`)
   await page.locator('svg[aria-label="积分余额趋势"] path.actual').waitFor()
-  assert.equal(await page.locator("#app > .row:first-child strong").textContent(), "700 积分")
-  assert.match(await page.locator("#app").textContent(), /约每天 100 积分/)
-  assert.match(await page.locator('[data-window="day"]').textContent(), /100 积分 · 占期初 12.5%/)
-  assert.match(await page.locator('[data-window="week"]').textContent(), /300 积分 · 占期初 30%/)
+  assert.equal(await page.locator("#app > .checkin-summary + .row strong").textContent(), "1,050 积分")
+  assert.match(await page.locator("#app").textContent(), /约每天 150 积分/)
+  assert.match(await page.locator("#app").textContent(), /今日签到1 \/ 2 已到账/)
+  assert.match(await page.locator('[data-window="day"]').textContent(), /150 积分 · 占期初 12.5%/)
+  assert.match(await page.locator('[data-window="week"]').textContent(), /450 积分 · 占期初 30%/)
   assert.equal(await page.locator('[data-window="day"] + .coverage').count(), 0)
   assert.match(await page.locator('[data-window="week"] + .coverage').textContent(), /当前实际覆盖 72 小时/)
   assert.ok(await page.evaluate(() => document.documentElement.getBoundingClientRect().height > 100))
+  if (process.env.RACCOON_PAGE_SCREENSHOT) {
+    await page.goto(`${base}/points.html`)
+    await trend.locator("svg.daily-chart").waitFor()
+    await page.waitForTimeout(1200)
+    await page.screenshot({ path: process.env.RACCOON_PAGE_SCREENSHOT, fullPage: true })
+  }
   assert.deepEqual(errors, [])
   console.log("points page CSP smoke: 3/3 passed (chart iframe, Cliproxy settings and usage panel)")
 } finally {

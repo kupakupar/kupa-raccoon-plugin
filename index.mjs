@@ -16,6 +16,8 @@ import { claimDailyPoints } from "./claim-worker.mjs"
 import { accountProxy, normalizeProxyConfig, proxyFetch } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
+import { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } from "./points-dashboard.mjs"
+import { recordDailyStats } from "./daily-stats.mjs"
 import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
 import { recordBalancePoint } from "./points-trend.mjs"
 import {
@@ -1547,7 +1549,7 @@ function dailyPoolLimit(bills, dailyRemain, dailyUnexpired) {
   return known ? dailyUnexpired : Math.max(DAILY_POOL_CAP, dailyRemain, dailyUnexpired)
 }
 
-async function queryUsage(token, account = "") {
+async function queryUsage(token, account = "", capture = null) {
   const [balanceRead, entitlement, bills, spending] = await Promise.all([
     availablePoints(token).then((value) => ({ value }), (error) => ({ error })),
     apiGetJson("/api/web/auth/v1/entitlement_info", token).catch(() => null),
@@ -1569,6 +1571,10 @@ async function queryUsage(token, account = "") {
   const spendingRows = spending?.items ?? (Array.isArray(bills?.items) && bills.items.some((item) => Number(item?.points) < 0) ? bills.items : [])
   const spendingComplete = spending ? !spending.full : spendingRows.length ? !bills?.full : true
   const consumption = summarizePointConsumption(spendingRows, { complete: spendingComplete })
+  if (capture) {
+    capture.items = spending ? spendingRows : (bills?.items ?? []).filter((item) => String(item?.biz_type ?? "") === "daily_grant")
+    capture.complete = Boolean(spending && !spending.full)
+  }
 
   // a daily_grant created today is the day's credits claimed: the claim
   // button (CLAIM_ACTION) goes, without waiting for the next day's check-in
@@ -2593,11 +2599,25 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   const usageInFlight = new Map()
   const pointsHistory = () => join(dirname(topBalanceFile()), "raccoon-points-history.json")
   const hostPointsHistory = () => join(dirname(topBalanceFile()), "balance-history.json")
+  const configDir = () => dirname(topBalanceFile())
+  const authFile = () => join(configDir(), "plugin-auth.json")
+  const checkinFile = () => join(configDir(), "plugin-checkin.json")
+  const settingsFile = () => join(configDir(), "settings.json")
+  const dailyStatsFile = () => join(configDir(), "raccoon-daily-stats.json")
+  const overview = ({ account = "", now = Date.now() } = {}) => {
+    const uid = resolveAccountUid(authFile(), account)
+    return {
+      now: new Date(now).toISOString(),
+      checkin: readCheckinSummary({ authFile: authFile(), checkinFile: checkinFile(), settingsFile: settingsFile(), now, account: uid }),
+      ...dailyBillSnapshot(dailyStatsFile(), { account: uid, now }),
+      autoClaim: process.env.RACCOON_AUTO_CLAIM !== "0",
+    }
+  }
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history, hostFile: hostPointsHistory() }).catch(() => {})
-    writePointsPanelSnapshot(history, undefined, hostPointsHistory())
+    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview }).catch(() => {})
+    writePointsPanelSnapshot(history, undefined, hostPointsHistory(), overview)
   }
   const billCredits = new BillCreditMatcher(async (credential) => await readBillsV2(credential.access, "all", 1), {
     timeoutMs: billCreditTimeoutMs(),
@@ -2614,13 +2634,15 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     if (cached && cached.until > Date.now()) throw cached.error
     if (cached) usageFailures.delete(key)
     if (usageInFlight.has(key)) return usageInFlight.get(key)
-    const pending = queryUsage(a.access, usageAccount(a))
-      .then((result) => {
+    const capture = {}
+    const pending = queryUsage(a.access, usageAccount(a), capture)
+      .then(async (result) => {
         usageFailures.delete(key)
         if (magpie && !result.stale) {
           const amount = Number.parseFloat(String(result.balance ?? "").replace(/,/g, ""))
           if (Number.isFinite(amount)) recordBalancePoint(pointsHistory(), usageAccount(a), amount)
-          writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory())
+          if (capture.items) await recordDailyStats(dailyStatsFile(), a, capture)
+          writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory(), overview)
         }
         return result
       })
