@@ -1,11 +1,14 @@
 {
   "name": "kupa-raccoon-plugin",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "description": "kupa小浣熊",
   "type": "module",
   "main": "./opencode.mjs",
-  "exports": { ".": "./opencode2.mjs" },
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
   "files": [
+    "account-proxy.mjs",
     "index.mjs",
     "claim-worker.mjs",
     "host-failover.mjs",
@@ -37,21 +40,29 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "playwright-core": "1.66.0"
+    "playwright-core": "1.66.0",
+    "proxy-agent": "8.0.3"
   },
   "magpie": {
     "name": "kupa小浣熊",
     "page": {
       "title": "kupa小浣熊积分趋势",
-      "titles": { "en": "Raccoon points trend" },
+      "titles": {
+        "en": "Raccoon points trend"
+      },
       "file": "ui/points.html",
-      "service": { "port": 34783, "option": "port" }
+      "service": {
+        "port": 34783,
+        "option": "port"
+      }
     },
     "panels": [
       {
         "slot": "usage",
         "title": "kupa小浣熊积分趋势",
-        "titles": { "en": "Raccoon points trend" },
+        "titles": {
+          "en": "Raccoon points trend"
+        },
         "file": "ui/panel.html"
       }
     ],

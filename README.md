@@ -14,6 +14,16 @@ The provider keeps the protocol ID `raccoon`, so existing Raccoon account record
 
 This independent package is derived from the Raccoon provider in [magpie-community/plugins](https://github.com/magpie-community/plugins), under the MIT License. It is not published by SenseTime.
 
+## 每账号出口 IP（Cliproxy）
+
+打开插件的「kupa小浣熊积分趋势」页面，展开 **出口 IP / Cliproxy**，填写 HTTP(S) 或 SOCKS5 主机、端口、基础用户名、密码、地区和 1–120 分钟 sticky 时长后保存。也可使用 `RACCOON_CLIPROXY_MODE`、`RACCOON_CLIPROXY_HOST`、`RACCOON_CLIPROXY_PORT`、`RACCOON_CLIPROXY_USERNAME`、`RACCOON_CLIPROXY_PASSWORD`、`RACCOON_CLIPROXY_REGION`、`RACCOON_CLIPROXY_STICKY_MINUTES`、`RACCOON_CLIPROXY_SESSION_SEED` 配置。
+
+- 按稳定 UID 生成确定且互不相同的 `sid`，同一 UID 换 Token 后不变；不同 UID 不共享会话。`sessionSeed` 首次保存时在本机生成并保留，不在页面回显。
+- 模型聊天、模型目录、Token 刷新、额度/账单查询和签到浏览器使用同一账号、同一 sticky 用户名。地区示例为 `Rand` 或 `US_DE_SG_BR`。
+- 代理连接或认证失败会明确报错，**不会静默回退直连**。选择 `off` 才恢复宿主原有的代理/直连行为。
+- 密码仅保存于本机插件选项；Playwright 的 `server` 不嵌账号密码，诊断、趋势 JSON 和公开状态不输出完整认证代理 URL。
+- 按 Cliproxy 官方规则，同一 `sid` 只在设定时长内保持出口，到期会自动切换；它不是永久固定 IP。需要长期固定地址时应使用静态 ISP 产品。保存插件选项会重载插件宿主，但不会重启 Magpie 主进程。
+
 ## Development
 
 ```sh
@@ -27,6 +37,7 @@ The browser smoke test uses an existing Edge installation on Windows and Chrome 
 
 ## Features
 
+- **Per-account Cliproxy exits**: the plugin page configures HTTP(S) or SOCKS5 with a region and 1–120 minute sticky duration. A stable per-UID HMAC session id is shared by chat, catalog, token renewal, usage/billing reads and the claim browser. Proxy failures fail closed instead of silently using a direct connection; credentials stay out of the browser server URL, trend data and diagnostics. Sticky sessions are not a guarantee of a permanent IP.
 - **Sign-in methods**:
   1. Browser OAuth with automatic loopback return: confirm authorization in the browser; no desktop client or pasted code is needed.
   2. Manual callback URL / token fallback (paste `office-raccoon://auth/callback?code=...`, or raw JWT `access_token` / JSON token pair).

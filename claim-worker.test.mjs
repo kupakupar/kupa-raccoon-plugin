@@ -3,13 +3,32 @@ import { EventEmitter } from "node:events"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { additionalTermsDocument, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
+import { additionalTermsDocument, claimBrowserLaunchOptions, claimUserAgent, ClaimAttemptQueue, debugFailure, dismissBlockingNotices, dismissUpdateDialog, markCaptchaRejected, resultFromClaim, runPreparedClaim, shouldOfferManualClaim } from "./claim-worker.mjs"
 
 test("the headless claim browser keeps the installed browser's normal user agent", () => {
   expect(claimUserAgent("Mozilla/5.0 HeadlessChrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"))
     .toBe("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0")
   expect(claimUserAgent("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36"))
     .toBe("Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36")
+})
+
+test("the claim browser receives the account proxy without embedding credentials in its server", () => {
+  const options = claimBrowserLaunchOptions({
+    headless: true,
+    proxy: {
+      server: "http://127.0.0.1:3010",
+      username: "fixture-cliproxy-user",
+      password: "fixture-cliproxy-password",
+    },
+  })
+  expect(options.proxy).toEqual({
+    server: "http://127.0.0.1:3010",
+    username: "fixture-cliproxy-user",
+    password: "fixture-cliproxy-password",
+  })
+  expect(options.proxy.server).not.toContain("{{SECRET_37k6knib}}")
+  expect(options.proxy.server).not.toContain("fixture-password")
+  expect(claimBrowserLaunchOptions({ headless: true }).proxy).toBeUndefined()
 })
 
 function queuePage() {

@@ -8,10 +8,12 @@
 
 import { createHash, randomUUID, randomBytes } from "node:crypto"
 import { createServer } from "node:http"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import { claimDailyPoints } from "./claim-worker.mjs"
+import { accountProxy, normalizeProxyConfig, proxyFetch } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
 import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
@@ -50,13 +52,20 @@ const SITE = "https://www.xiaohuanxiong.com"
 const mainOrigin = () => (process.env.RACCOON_MAIN_SITE_URL || SITE).replace(/\/+$/, "")
 const authBase = () => (process.env.RACCOON_AUTH_API_BASE || `${mainOrigin()}/api/web/auth/v1`).replace(/\/+$/, "")
 const llmBase = () => (process.env.RACCOON_LLM_BASE_URL || `${mainOrigin()}/api/web/llm/v2`).replace(/\/+$/, "")
+const accountProxyScope = new AsyncLocalStorage()
+const proxyEnabled = (options) => normalizeProxyConfig(options).mode !== "off"
+const withAccountProxy = (account, options, run) => accountProxyScope.run(accountProxy(account, options), run)
 const raccoonFetch = (input, init) => {
+  const proxy = accountProxyScope.getStore()
+  const fetchImpl = proxy
+    ? (requestInput, requestInit) => proxyFetch(requestInput, requestInit, proxy, globalThis.fetch)
+    : globalThis.fetch
   try {
     new URL(input)
   } catch {
-    return globalThis.fetch(input, init)
+    return fetchImpl(input, init)
   }
-  return fetchWithHostFailover(input, init, globalThis.fetch)
+  return fetchWithHostFailover(input, init, fetchImpl)
 }
 
 const EARLY_MS = 60 * 1000
@@ -1998,7 +2007,7 @@ function serializeDailyClaim(run) {
   return pending
 }
 
-async function runDailyClaim(a, runner, { forceSerial = false, manual = false } = {}) {
+async function runDailyClaim(a, runner, { forceSerial = false, manual = false, proxy = null } = {}) {
   const key = checkInAccount(a)
   if (claimInFlight.has(key)) return claimInFlight.get(key)
   const run = async () => {
@@ -2008,6 +2017,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false } 
       const result = await runner({
         access: a.access,
         refresh: a.refresh || "",
+        ...(proxy ? { proxy } : {}),
         ...(manual ? { manualOnly: true } : {}),
         ...(runner === claimDailyPoints ? { onDiagnostic: recordClaimDiagnostic } : {}),
       })
@@ -2052,7 +2062,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false } 
 //   - bills that can't be read after the call: failed, tried again later.
 // A before-read that fails leaves only claimed from done untold: a grant
 // today then reads done, never claimed.
-async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false } = {}) {
+async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, { serializeClaimRunner = false, proxy = null } = {}) {
   const token = a.access
   const today = beijingTodayKey()
   const claimAccount = checkInAccount(a)
@@ -2138,7 +2148,7 @@ async function performCheckIn(a, getAuth, save, claimRunner = claimDailyPoints, 
 
   if (!dailyGrantAlreadyToday && (claim === "claimable" || settingInfoWaf) && process.env.RACCOON_AUTO_CLAIM !== "0") {
     try {
-      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner })
+      const result = await runDailyClaim(a, claimRunner, { forceSerial: serializeClaimRunner, proxy })
       if (result?.outcome === "backoff") {
         return dailyClaimFailure(
           result.kind === "circuit"
@@ -2647,6 +2657,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth } = {}) {
+        return withAccountProxy(auth, options, async () => {
         try {
           let token = ""
           if (auth?.type === "oauth" && (auth.access || auth.source === "desktop")) {
@@ -2661,12 +2672,14 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           // it read last, or takes the account to serve every model
           return fellBack(provider.models)
         }
+        })
       },
     },
     auth: {
       provider: PROVIDER_ID,
       refreshLead: LEAD_MS,
       async refresh(auth) {
+        return withAccountProxy(auth, options, async () => {
         if (auth?.type !== "oauth" || !auth.access || !canRefresh(auth)) return undefined
         const { a, didRenew } = await currentAuth(client, auth, true, { host: true })
         // handed to magpie, which saves what this gives (plugins#1909)
@@ -2683,6 +2696,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           ...(a.name ? { name: a.name } : {}),
           ...(phone ? { phone, cardName: phone } : {}),
         }
+        })
       },
       async loader(getAuth) {
         const auth = await getAuth()
@@ -2691,6 +2705,8 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           baseURL: llmBase(),
           apiKey: "raccoon",
           async fetch(input, init = {}) {
+            const proxyAuth = proxyEnabled(options) ? await getAuth() : null
+            return withAccountProxy(proxyAuth, options, async () => {
             const req = input instanceof Request ? input : null
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
@@ -2817,11 +2833,13 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             const restricted = await restrictedAnswer(res, signInState, a?.access)
             if (restricted) return restricted
             return attachBillCredit(res, requestedModel, signInState, models, billCredits, creditKey, a, creditAccount)
+            })
           },
         }
       },
       async usage(getAuth) {
         const auth = await getAuth()
+        return withAccountProxy(auth, options, async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { error: "not signed in", signIn: "kept" }
         }
@@ -2855,6 +2873,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             signIn: e?.signIn === "expired" ? "expired" : "kept",
           }
         }
+        })
       },
       // Explicit manual verification skips automatic sliding and backoff,
       // but remains inside the same account and global browser queues.
@@ -2862,6 +2881,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         if (id !== CLAIM_ACTION.id) throw new Error(`Raccoon's card has no action ${JSON.stringify(String(id))}`)
         if (!manualClaimEnabled()) return { outcome: "failed", message: AUTO_DAILY_CLAIM_RETRY_HINT }
         const auth = await getAuth()
+        return withAccountProxy(auth, options, async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
         }
@@ -2874,6 +2894,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         const result = await runDailyClaim(a, claimRunner || claimDailyPoints, {
           manual: true,
           forceSerial: options?.serializeClaimRunner === true,
+          proxy: accountProxy(a, options),
         })
         if (result?.outcome === "claimed" || result?.outcome === "done") {
           setClaimWait(usageAccount(a), "")
@@ -2888,9 +2909,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           return { ...result, url: CLAIM_PAGE, ...CLAIM_OPENED }
         }
         return result
+        })
       },
       async checkin(getAuth) {
         const auth = await getAuth()
+        return withAccountProxy(auth, options, async () => {
         if (auth?.type !== "oauth" || !(auth.access || auth.source === "desktop")) {
           return { outcome: "failed", message: "not signed in" }
         }
@@ -2910,12 +2933,14 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
             try {
               return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                 serializeClaimRunner: options?.serializeClaimRunner === true,
+                proxy: accountProxy(a, options),
               })
             } catch (e) {
               if (e?.signIn === "expired" && canRefresh(a)) {
                 ;({ a } = await currentAuth(client, a, true, { getAuth }))
                 return await performCheckIn(a, getAuth, saveAuth, claimRunner, {
                   serializeClaimRunner: options?.serializeClaimRunner === true,
+                  proxy: accountProxy(a, options),
                 })
               }
               throw e
@@ -2927,6 +2952,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
           })
         checkInInFlight.set(key, pending)
         return pending
+        })
       },
       methods: [
         {
@@ -3005,4 +3031,6 @@ export const _internal = {
   claimCircuit,
   checkInAccount,
   sameStableAccount,
+  accountProxy,
+  proxyFetch,
 }

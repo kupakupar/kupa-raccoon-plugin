@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { playwrightProxy, proxyFetch } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 
 const CLAIM_PATH = "/api/web/points/v2/daily-claim"
@@ -41,15 +42,19 @@ async function responseJson(response) {
   }
 }
 
-async function settingInfo(access, origin) {
-  const response = await fetchWithHostFailover(`${origin}/api/web/office/v3/setting_info`, {
+async function settingInfo(access, origin, proxy = null) {
+  const input = `${origin}/api/web/office/v3/setting_info`
+  const init = {
     headers: {
       Accept: "application/json",
       Authorization: `Bearer ${access}`,
       "X-Raccoon-Language": "zh",
     },
     signal: AbortSignal.timeout(20_000),
-  })
+  }
+  const response = proxy
+    ? await fetchWithHostFailover(input, init, (url, options) => proxyFetch(url, options, proxy, globalThis.fetch))
+    : await fetchWithHostFailover(input, init)
   const payload = await responseJson(response)
   if (!response.ok || payload.code !== 0) {
     const error = publicError(payload, `HTTP ${response.status}`, response.status)
@@ -319,6 +324,19 @@ async function importPlaywright(modulePath) {
 
 export function claimUserAgent(userAgent) {
   return String(userAgent || "").replace(/HeadlessChrome\//g, "Chrome/")
+}
+
+export function claimBrowserLaunchOptions({ channel = "", executablePath = "", headless = true, manual = false, proxy = null } = {}) {
+  return {
+    ...(channel ? { channel } : {}),
+    ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy: playwrightProxy(proxy) } : {}),
+    headless,
+    args: [
+      "--disable-blink-features=AutomationControlled",
+      ...(manual ? ["--window-size=480,760"] : []),
+    ],
+  }
 }
 
 export async function dismissUpdateDialog(page, timeout = 5_000) {
@@ -712,6 +730,7 @@ async function runManualClaim(page, access, prepared, manualTimeoutMs, onDiagnos
 async function claimDailyPointsOnce({
   access,
   refresh = "",
+  proxy = null,
   headless = process.env.RACCOON_HEADLESS !== "0",
   channel = process.env.RACCOON_BROWSER_CHANNEL || (process.platform === "win32" ? "msedge" : "chrome"),
   origin = process.env.RACCOON_CLAIM_ORIGIN || process.env.RACCOON_ORIGIN || "https://xiaohuanxiong.com",
@@ -726,7 +745,7 @@ async function claimDailyPointsOnce({
   const site = String(origin).replace(/\/+$/, "")
   let before
   try {
-    before = await settingInfo(token, site)
+    before = await settingInfo(token, site, proxy)
   } catch (error) {
     if (!error?.waf) throw error
   }
@@ -741,15 +760,7 @@ async function claimDailyPointsOnce({
   }
 
   const { chromium } = await importPlaywright(playwrightModule)
-  const browser = await chromium.launch({
-    ...(channel ? { channel } : {}),
-    ...(executablePath ? { executablePath } : {}),
-    headless,
-    args: [
-      "--disable-blink-features=AutomationControlled",
-      ...(manual ? ["--window-size=480,760"] : []),
-    ],
-  })
+  const browser = await chromium.launch(claimBrowserLaunchOptions({ channel, executablePath, headless, manual, proxy }))
   let browserPageReady = false
   try {
     const probe = await browser.newPage()
