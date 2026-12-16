@@ -157,7 +157,7 @@ async function runScenario(name, scenario) {
     proxy.url = new URL(proxy.url)
     proxy.url.port = String(proxyServer.server.address().port)
     proxy.url = proxy.url.href
-    claimOrigin = `http://raccoon.fixture:${address.port}`
+    claimOrigin = origin
   } else if (scenario.proxy) {
     proxyServer = createServer((request, response) => {
       const target = new URL(request.url)
@@ -417,6 +417,32 @@ const scenarios = {
       assert.equal(claims.length, 1)
       assert.equal(prepares.length, 1)
       assert.equal(launchOptions.length, 1)
+    },
+  },
+  "slider-hidden-after-rejection": {
+    sdk: { mode: "slider-hidden-retry" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
+    },
+  },
+  "slider-hidden-requires-explicit-reinit": {
+    sdk: { mode: "slider-hidden-manual-reinit" },
+    claim({ number }) {
+      return { payload: number === 1 ? captchaRejected : claimed }
+    },
+    async assert({ result, claims, prepares, launchOptions }) {
+      assert.equal(result.outcome, "claimed")
+      assert.equal(claims.length, 2)
+      assert.equal(prepares.length, 1)
+      assert.equal(launchOptions.length, 1)
+      assert.equal(claims[0].claim_token, claims[1].claim_token)
     },
   },
   "sdk-error": {
