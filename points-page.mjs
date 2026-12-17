@@ -55,6 +55,7 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
     server.once("error", reject)
     server.listen(port, host, resolve)
   })
+  server.on("error", () => {})
   return server
 }
 

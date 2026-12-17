@@ -2616,7 +2616,13 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview }).catch(() => {})
+    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview }).then((server) => {
+      server.on("error", (error) => {
+        void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务错误：${error?.message || error}` } })
+      })
+    }, (error) => {
+      void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务启动失败：${error?.message || error}` } })
+    })
     writePointsPanelSnapshot(history, undefined, hostPointsHistory(), overview)
   }
   const billCredits = new BillCreditMatcher(async (credential) => await readBillsV2(credential.access, "all", 1), {
