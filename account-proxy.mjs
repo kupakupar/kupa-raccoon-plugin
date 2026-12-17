@@ -9,6 +9,7 @@ const CLIPROXY_SID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz1
 const REDIRECTS = new Set([301, 302, 303, 307, 308])
 const SENSITIVE_HEADERS = ["authorization", "cookie", "proxy-authorization"]
 const agents = new Map()
+const socksRelays = new Map()
 
 function text(value, fallback = "") {
   return typeof value === "string" ? value.trim() : fallback
@@ -413,6 +414,33 @@ async function agentFetch(input, init, proxy) {
 export async function proxyFetch(input, init = {}, proxyValue, fallbackFetch = globalThis.fetch) {
   const proxy = parsedProxy(proxyValue)
   if (!proxy) return fallbackFetch(input, init)
+  if (proxy.mode === "socks5") {
+    let pending = socksRelays.get(proxy.url)
+    if (!pending) {
+      pending = startBrowserProxyRelay(proxy).catch((error) => {
+        socksRelays.delete(proxy.url)
+        throw error
+      })
+      socksRelays.set(proxy.url, pending)
+      if (socksRelays.size > 256) {
+        const oldest = socksRelays.keys().next().value
+        if (oldest !== proxy.url) {
+          const stale = socksRelays.get(oldest)
+          socksRelays.delete(oldest)
+          void stale?.then((relay) => relay.close()).catch(() => {})
+        }
+      }
+    }
+    const relay = await pending
+    if (process.versions?.bun) {
+      try {
+        return await fallbackFetch(input, { ...init, proxy: relay.server })
+      } catch (error) {
+        throw safeProxyError(error, proxy)
+      }
+    }
+    return await agentFetch(input, init, { ...proxy, mode: "http", url: relay.server })
+  }
   try {
     if (proxy.mode === "http" && process.versions?.bun) {
       return await fallbackFetch(input, { ...init, proxy: proxy.url })
@@ -426,4 +454,7 @@ export async function proxyFetch(input, init = {}, proxyValue, fallbackFetch = g
 export function resetProxyAgents() {
   for (const agent of agents.values()) agent?.destroy?.()
   agents.clear()
+  const relays = [...socksRelays.values()]
+  socksRelays.clear()
+  return Promise.allSettled(relays.map(async (pending) => (await pending).close()))
 }

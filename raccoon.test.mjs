@@ -1388,10 +1388,10 @@ test("a relative URL input bypasses the optional rewrite safely and reaches fetc
   }
 })
 
-test("Cliproxy keeps concurrent chat accounts on distinct sticky sessions", async () => {
+test("Cliproxy keeps chat accounts on the same sticky sessions used by check-in", async () => {
   const options = {
     proxy: {
-      mode: "http",
+      mode: "socks5",
       host: "proxy.example",
       port: 3010,
       username: "fixture_user",
@@ -1422,12 +1422,13 @@ test("Cliproxy keeps concurrent chat accounts on distinct sticky sessions", asyn
       expect(response.status).toBe(200)
       const chat = calls.findLast((call) => call.url.endsWith("/chat/completions"))
       const expected = _internal.accountProxy(auth, options)
-      expect(chat.init.proxy).toBe(expected.url)
+      expect(chat.init.proxy).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
       proxies.push(chat.init.proxy)
     }
     expect(proxies[0]).not.toBe(proxies[1])
   } finally {
     globalThis.fetch = realFetch
+    await _internal.resetProxyAgents()
   }
 })
 

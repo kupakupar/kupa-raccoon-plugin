@@ -1,6 +1,6 @@
 {
   "name": "kupa-raccoon-plugin",
-  "version": "0.2.25",
+  "version": "0.2.26",
   "description": "kupa小浣熊",
   "type": "module",
   "main": "./opencode.mjs",

@@ -13,7 +13,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "no
 import { homedir, release } from "node:os"
 import { dirname, join } from "node:path"
 import { claimDailyPoints } from "./claim-worker.mjs"
-import { accountProxy, normalizeProxyConfig, proxyFetch } from "./account-proxy.mjs"
+import { accountProxy, normalizeProxyConfig, proxyFetch, resetProxyAgents } from "./account-proxy.mjs"
 import { fetchWithHostFailover, isVolcWafBlock } from "./host-failover.mjs"
 import { OnboardingLedger, claimOnboarding, reconcileOnboardingRewards } from "./onboarding.mjs"
 import { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } from "./points-dashboard.mjs"
@@ -3055,4 +3055,5 @@ export const _internal = {
   sameStableAccount,
   accountProxy,
   proxyFetch,
+  resetProxyAgents,
 }
