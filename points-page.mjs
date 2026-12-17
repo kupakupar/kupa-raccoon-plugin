@@ -51,9 +51,30 @@ export async function startPointsPage({ port, file, hostFile = "", host = "127.0
     response.writeHead(200, pageHeaders)
     response.end(request.method === "HEAD" ? undefined : readFileSync(new URL("./ui/chart.html", import.meta.url)))
   })
+  const deadline = Date.now() + 20_000
   await new Promise((resolve, reject) => {
-    server.once("error", reject)
-    server.listen(port, host, resolve)
+    let retryTimer
+    const fail = (error) => {
+      if (error?.code !== "EADDRINUSE" && !/Failed to start server\. Is port .* in use\?/.test(String(error?.message))) {
+        server.off("listening", listening)
+        reject(error)
+        return
+      }
+      if (Date.now() >= deadline) {
+        server.off("listening", listening)
+        reject(error)
+        return
+      }
+      retryTimer = setTimeout(() => server.listen(port, host), 250)
+    }
+    const listening = () => {
+      clearTimeout(retryTimer)
+      server.off("error", fail)
+      resolve()
+    }
+    server.on("error", fail)
+    server.once("listening", listening)
+    server.listen(port, host)
   })
   server.on("error", () => {})
   return server
