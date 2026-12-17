@@ -91,7 +91,6 @@ export class OnboardingLedger {
   read(account) {
     const key = this.accountKey(account)
     if (!key) return normalizeOnboardingGrants(null, account?.onboardingSettled === true)
-    if (this.memory.has(key)) return { ...this.memory.get(key) }
     const file = typeof this.file === "function" ? this.file() : this.file
     let value = null
     let all = {}
@@ -107,7 +106,10 @@ export class OnboardingLedger {
         value = { ...candidate, ...value }
       }
     }
-    const grants = normalizeOnboardingGrants(value, account?.onboardingSettled === true)
+    const cached = this.memory.get(key)
+    const grants = Object.keys(value ?? {}).length
+      ? normalizeOnboardingGrants({ ...cached, ...value }, account?.onboardingSettled === true)
+      : normalizeOnboardingGrants(cached, account?.onboardingSettled === true)
     this.memory.set(key, grants)
     return grants
   }

@@ -28,9 +28,10 @@ beforeEach(() => {
   process.env.RACCOON_TOP_BALANCE_FILE = join(topDir, "raccoon-top-balance.json")
 })
 
-afterEach(() => {
+afterEach(async () => {
   server?.stop(true)
   server = null
+  await _internal.flushStateWrites()
   if (tempDir) {
     rmSync(tempDir, { recursive: true, force: true })
     tempDir = null
@@ -2525,6 +2526,7 @@ test("checkin single-flights one account without blocking another account", asyn
   const duplicate = hooks.auth.checkin(async () => authFor("same-account", mainToken))
   const other = hooks.auth.checkin(async () => authFor("other-account", otherToken))
   expect(await other).toMatchObject({ outcome: "claimed", credit: 300 })
+  await Bun.sleep(0)
   expect(runnerCalls).toBe(2)
   releaseMain()
   expect(await Promise.all([first, duplicate])).toEqual([
