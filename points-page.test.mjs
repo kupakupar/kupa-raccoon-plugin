@@ -39,7 +39,6 @@ test("the loopback trend service serves points and refuses foreign origins", asy
     rmSync(dir, { recursive: true, force: true })
   }
 })
-
 test("the usage panel snapshot contains trend points and no account credentials", () => {
   const dir = mkdtempSync(join(tmpdir(), "raccoon-snapshot-"))
   try {
@@ -63,13 +62,15 @@ test("the page service takes over a fixed port after the old host releases it", 
     const file = join(dir, "balance-history.json")
     first = await startPointsPage({ port: 0, file })
     const port = first.address().port
-    second = startPointsPage({ port, file })
+    const states = []
+    second = startPointsPage({ port, file, onStatus: ({ state }) => states.push(state) })
     await new Promise((resolve) => setTimeout(resolve, 100))
     await new Promise((resolve) => first.close(resolve))
     const server = await second
     expect(server.address().port).toBe(port)
     const response = await fetch(`http://127.0.0.1:${port}/`)
     expect(response.status).toBe(200)
+    expect(states).toEqual(["waiting", "ready"])
   } finally {
     first?.close()
     ;(await Promise.resolve(second).catch(() => null))?.close()

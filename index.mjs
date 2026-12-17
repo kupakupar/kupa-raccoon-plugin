@@ -1665,7 +1665,7 @@ async function queryUsage(token, account = "", capture = null) {
     const usedPts = Math.max(0, limit - dailyRemain)
     const dailyNext = nextToRunOut(heldByGrants(live.filter((g) => g.daily), dailyRemain))
     windows.push({
-      name: "Daily pool",
+      name: "每日积分池",
       used: limit > 0 ? (100 * usedPts) / limit : 0,
       display: `${usedPts} / ${limit}`,
       amount: usedPts,
@@ -1680,7 +1680,7 @@ async function queryUsage(token, account = "", capture = null) {
   if (settledTotal) {
     const used = grantedFromBills - avail
     windows.push({
-      name: "Credits",
+      name: "积分余额",
       used: (100 * used) / grantedFromBills,
       display: `${used} / ${grantedFromBills}`,
       amount: used,
@@ -1694,7 +1694,7 @@ async function queryUsage(token, account = "", capture = null) {
     // bill, keep the routing window balance-only instead of inventing a
     // near-full percentage from the small decline since observation began.
     windows.push({
-      name: "Credits",
+      name: "积分余额",
       balance: avail,
       unit: "credits",
       ...(observedAt ? { asOf: observedAt, partial: true } : {}),
@@ -1890,7 +1890,7 @@ const CLAIM_PAGE = `${SITE}/work`
 // explicit click bypasses automatic backoff, but still uses the serial queue.
 const CLAIM_ACTION = {
   id: "daily-claim",
-  label: "Verify & claim daily credits",
+  label: "验证并领取每日积分",
   labels: { zh: "手动验证领取", "zh-TW": "手動驗證領取", ja: "手動で認証して受け取る", de: "Manuell bestätigen und abholen" },
 }
 
@@ -2616,7 +2616,10 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview }).then((server) => {
+    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview, onStatus: ({ state }) => {
+      if (state === "waiting") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "warn", message: "积分趋势页面正在等待旧宿主释放端口，释放后会自动恢复" } })
+      if (state === "ready") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "info", message: "积分趋势页面已恢复" } })
+    } }).then((server) => {
       server.on("error", (error) => {
         void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务错误：${error?.message || error}` } })
       })
