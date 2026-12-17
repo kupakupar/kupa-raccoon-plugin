@@ -42,10 +42,11 @@ function inlinePage(html, servicePort) {
   let output = html.replace(/<script\b([^>]*?)\bsrc\s*=\s*"([^"]+)"([^>]*)>\s*<\/script\s*>/g, (tag, before, ref, after) => {
     if (ref.includes("/") && ref !== "_magpie/bridge.js") return tag
     const source = ref === "_magpie/bridge.js"
-      ? `globalThis.__magpieInlined=1;globalThis.__testOptions={port:${servicePort},custom:"kept"};globalThis.magpie={ready:Promise.resolve(),service:"http://127.0.0.1:${servicePort}/",visible:true,options:{get:async()=>globalThis.__testOptions,set:async(next)=>{globalThis.__testOptions=next}},onVisibility(){}};const append=Node.prototype.appendChild;Node.prototype.appendChild=function(node,...rest){if(node instanceof HTMLScriptElement&&node.hasAttribute("src")&&!node.__magpieDone&&!/^(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i.test(node.getAttribute("src"))){const put=()=>{node.__magpieDone=true;append.call(this,node,...rest)};fetch(node.src).then(response=>response.text()).then(source=>{node.src="data:text/javascript;base64,"+btoa(source);put()}).catch(put);return node}return append.call(this,node,...rest)};`
+      ? `globalThis.__magpieInlined=1;globalThis.__testOptions={port:${servicePort},custom:"kept"};globalThis.magpie={ready:Promise.resolve(),service:"http://127.0.0.1:${servicePort}/",visible:true,options:{get:async()=>globalThis.__testOptions,set:async(next)=>{globalThis.__testOptions=next}},onVisibility(){}};`
       : readFileSync(join(directory, ref), "utf8")
-    const script = `<script>${source}\n</script>`
-    hashes.push(`'sha256-${createHash("sha256").update(`${source}\n`).digest("base64")}'`)
+    const content = sourceBufferToHtmlScript(source)
+    hashes.push(`'sha256-${createHash("sha256").update(content).digest("base64")}'`)
+    const script = `<script>${content}</script>`
     if (/\bdefer\b/.test(before + after)) { scripts.push(script); return "" }
     return script
   })
@@ -54,6 +55,9 @@ function inlinePage(html, servicePort) {
     return ref ? `<style>${readFileSync(join(directory, ref), "utf8")}</style>` : tag
   })
   return { document: output.replace("</body>", `${scripts.join("\n")}\n</body>`), hashes }
+}
+function sourceBufferToHtmlScript(source) {
+  return `${source.replaceAll("\r\n", "\n").replaceAll("\r", "\n")}\n`
 }
 try {
   service = await startPointsPage({ port: 0, file: historyFile, overview })
@@ -89,6 +93,13 @@ try {
   page.on("response", (response) => { if (response.status() >= 400) errors.push(`${response.status()} ${response.url()}`) })
   page.on("console", (message) => { if (message.type() === "error" && !message.location().url.endsWith("/favicon.ico")) errors.push(message.text()) })
   const base = `http://127.0.0.1:${host.address().port}`
+  const initial = inlinePage(readFileSync(join(directory, "points.html"), "utf8"), servicePort)
+  const expected = initial.document.match(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/g) || []
+  for (const tag of expected) {
+    const source = tag.replace(/^<script\b[^>]*>/, "").replace(/<\/script\s*>$/, "")
+    const hash = `'sha256-${createHash("sha256").update(source).digest("base64")}'`
+    if (!initial.hashes.includes(hash)) throw new Error("the host fixture did not hash the exact inline script")
+  }
   await page.goto(`${base}/points.html`)
   const trend = page.locator("#trend-wrap")
   await trend.locator('svg[aria-label="积分余额趋势"] path.actual').waitFor()
@@ -165,7 +176,7 @@ try {
 } finally {
   await browser?.close()
   if (host) await new Promise((resolve) => host.close(resolve))
-  if (service) await new Promise((resolve) => service.close(resolve))
+  if (service) await service.close()
   writeFileSync(join(directory, "trend.js"), "globalThis.__raccoonTrend={accounts:0,accountNames:[],points:[]};\n")
   rmSync(temp, { recursive: true, force: true })
 }

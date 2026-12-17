@@ -34,8 +34,8 @@ test("daily snapshots merge and deduplicate bills without storing credentials", 
     expect(await recordDailyStats(file, account, { items, complete: true, now })).toBe(true)
     expect(await recordDailyStats(file, account, { items, now })).toBe(true)
     const data = dailyBillSnapshot(file, { now, account: "uid-a" })
-    expect(data.complete).toBe(true)
     expect(data.dailyBills.days.at(-4)).toMatchObject({ spent: 4.25, granted: 300, bills: 2, complete: false })
+    expect(data.complete).toBe(false)
     expect(readFileSync(file, "utf8")).not.toContain("synthetic-secret")
     expect(await recordDailyStats(file, {}, { items })).toBe(false)
   } finally { rmSync(dir, { recursive: true, force: true }) }

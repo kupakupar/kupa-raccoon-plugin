@@ -33,8 +33,29 @@ function publicError(payload, fallback, status) {
   return error
 }
 
-async function responseJson(response) {
-  const text = await response.text()
+export async function responseJson(response, { timeoutMs = 20_000 } = {}) {
+  let text
+  let timer
+  try {
+    const reading = response.text()
+    text = await Promise.race([
+      reading,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new Error("读取每日积分响应超时")
+          error.code = "CLAIM_RESPONSE_TIMEOUT"
+          try { void response.body?.cancel?.(error).catch(() => {}) } catch {}
+          reject(error)
+        }, Math.max(1, Number(timeoutMs) || 20_000))
+      }),
+    ])
+  } catch (error) {
+    const wrapped = new Error(`读取每日积分响应超时或失败：${error?.message || error}`)
+    wrapped.code = error?.code || "CLAIM_RESPONSE_TIMEOUT"
+    throw wrapped
+  } finally {
+    clearTimeout(timer)
+  }
   try {
     return JSON.parse(text)
   } catch {
@@ -409,27 +430,35 @@ async function needsManualTerms(page) {
 }
 
 async function prepareClaim(page, access) {
-  const { status, payload } = await page.evaluate(async (token) => {
-    const response = await fetch("/api/web/points/v2/daily-claim/prepare", {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "X-Raccoon-Language": "zh",
-      },
-      body: "{}",
-    })
-    const text = await response.text()
-    let payload
+  const response = await page.evaluate(async (token) => {
     try {
-      payload = JSON.parse(text)
-    } catch {
-      payload = { message: text.slice(0, 300) }
+      const response = await fetch("/api/web/points/v2/daily-claim/prepare", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "X-Raccoon-Language": "zh",
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(20_000),
+      })
+      const text = await response.text()
+      let payload
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        payload = { message: text.slice(0, 300) }
+      }
+      return { status: response.status, payload }
+    } catch (error) {
+      const wrapped = new Error(`每日积分领取准备请求超时或失败：${error?.message || error}`)
+      wrapped.code = "CLAIM_PREPARE_TIMEOUT"
+      throw wrapped
     }
-    return { status: response.status, payload }
   }, access)
+  const { status, payload } = response
   if (Number(payload?.code) === 1000204) return { outcome: "done", message: "alreadyClaimed" }
   if (status !== 200 || Number(payload?.code) !== 0 || !payload?.data?.claim_token) {
     throw publicError(payload, `HTTP ${status}`, status)
@@ -495,8 +524,9 @@ async function initializeCaptcha(page, access, claimToken) {
               "X-Raccoon-Language": "zh",
             },
             body: JSON.stringify({ claim_token: preparedToken, captcha_param: param }),
+            signal: AbortSignal.timeout(20_000),
           })
-          const payload = await response.json().catch(() => ({}))
+          const payload = await response.json()
           const code = Number(payload?.code)
           if (code === 1000201 && state.sliderPending) {
             state.sliderPending = false

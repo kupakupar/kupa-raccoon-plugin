@@ -54,7 +54,7 @@ afterEach(() => {
   _internal.desktopOnboardingSettled.clear()
 })
 
-test("claim diagnostics retain only bounded non-credential metadata", () => {
+test("claim diagnostics retain only bounded non-credential metadata", async () => {
   const secret = `synthetic-${"x".repeat(80)}`
   for (let attempt = 0; attempt < 205; attempt++) {
     _internal.recordClaimDiagnostic({
@@ -66,6 +66,7 @@ test("claim diagnostics retain only bounded non-credential metadata", () => {
       detail: `https://fixture.invalid/path?token=${secret} 13800138000 ${secret}`,
     })
   }
+  await _internal.flushStateWrites()
   const file = _internal.claimDiagnosticFile()
   const raw = readFileSync(file, "utf8")
   const rows = JSON.parse(raw)
@@ -75,6 +76,34 @@ test("claim diagnostics retain only bounded non-credential metadata", () => {
   expect(raw).not.toContain(secret)
   expect(raw).not.toContain("13800138000")
   expect(raw).not.toContain("fixture.invalid/path")
+})
+
+test("closing the plugin stops the points page and flushes pending state", async () => {
+  const hooks = await RaccoonAuthPlugin({ client: { app: { log: async () => {} } }, magpie: true }, { port: 0 })
+  _internal.recordClaimDiagnostic({ stage: "claim-response", code: 0 })
+  await hooks.close()
+  await _internal.flushStateWrites()
+  expect(readFileSync(_internal.claimDiagnosticFile(), "utf8")).toContain("claim-response")
+})
+
+test("closing the same plugin twice shares one shutdown", async () => {
+  const hooks = await RaccoonAuthPlugin({ client: { app: { log: async () => {} } }, magpie: true }, { port: 0 })
+  await Promise.all([hooks.close(), hooks.close()])
+})
+
+test("closing during a page handover releases the late listener", async () => {
+  const probeServer = Bun.serve({ port: 0, fetch: () => new Response(null) })
+  const port = probeServer.port
+  await probeServer.stop(true)
+  const first = await RaccoonAuthPlugin({ client: { app: { log: async () => {} } }, magpie: true }, { port })
+  const probe = await fetch(`http://127.0.0.1:${port}/`)
+  expect(probe.status).toBe(200)
+  const second = await RaccoonAuthPlugin({ client: { app: { log: async () => {} } }, magpie: true }, { port })
+  await Bun.sleep(50)
+  await second.close()
+  await first.close()
+  await Bun.sleep(350)
+  await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow()
 })
 
 function startServer(routes) {

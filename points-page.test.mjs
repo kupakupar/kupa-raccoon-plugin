@@ -35,7 +35,7 @@ test("the loopback trend service serves points and refuses foreign origins", asy
     expect((await fetch(`${base}/api/trend`, { headers: { Origin: "https://example.invalid" } })).status).toBe(403)
     expect((await fetch(`${base}/trend.js`, { headers: { Origin: "https://example.invalid" } })).status).toBe(403)
   } finally {
-    server?.close()
+    await server?.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -65,15 +65,48 @@ test("the page service takes over a fixed port after the old host releases it", 
     const states = []
     second = startPointsPage({ port, file, onStatus: ({ state }) => states.push(state) })
     await new Promise((resolve) => setTimeout(resolve, 100))
-    await new Promise((resolve) => first.close(resolve))
+    await first.close()
     const server = await second
     expect(server.address().port).toBe(port)
     const response = await fetch(`http://127.0.0.1:${port}/`)
     expect(response.status).toBe(200)
     expect(states).toEqual(["waiting", "ready"])
   } finally {
-    first?.close()
-    ;(await Promise.resolve(second).catch(() => null))?.close()
+    await first?.close()
+    await (await Promise.resolve(second).catch(() => null))?.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("closing during a fixed-port handover never creates a late listener", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "raccoon-page-cancel-"))
+  const first = await startPointsPage({ port: 0, file: join(dir, "history.json") })
+  const port = first.address().port
+  const controller = new AbortController()
+  const second = startPointsPage({ port, file: join(dir, "history.json"), signal: controller.signal })
+  await Bun.sleep(50)
+  controller.abort()
+  await expect(second).rejects.toMatchObject({ code: "ABORT_ERR" })
+  await first.close()
+  await Bun.sleep(300)
+  await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test("an already-cancelled page does not listen or retain an abort listener", async () => {
+  const controller = new AbortController()
+  controller.abort()
+  await expect(startPointsPage({ port: 0, signal: controller.signal })).rejects.toMatchObject({ code: "ABORT_ERR" })
+})
+
+test("aborting a running page and closing it again completes both shutdown paths", async () => {
+  const controller = new AbortController()
+  const server = await startPointsPage({ port: 0, signal: controller.signal })
+  const port = server.address().port
+  controller.abort()
+  await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow()
+  let callbackCalled = false
+  await server.close(() => { callbackCalled = true })
+  expect(callbackCalled).toBe(true)
+  await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow()
 })

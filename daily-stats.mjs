@@ -1,10 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { dirname } from "node:path"
+import { updateJsonFile } from "./json-file.mjs"
 
 const DAY = 86_400_000
 const KEEP_MS = 180 * DAY
 const MAX_BILLS = 2_000
-const writes = new Map()
 const round = (value) => Math.round(value * 10_000) / 10_000
 const timeOf = (value) => typeof value === "number" ? value : Date.parse(value)
 const dayOf = (at) => new Date(timeOf(at) + 8 * 3600_000).toISOString().slice(0, 10)
@@ -41,38 +39,32 @@ export function summarizeDailyBills(items, { now = Date.now(), days = 30, comple
   return { today: dayOf(now), days: output, complete: complete === true }
 }
 
-function writeDailyStats(file, account, { items = [], complete = false, now = Date.now() } = {}) {
+async function writeDailyStats(file, account, { items = [], complete = false, now = Date.now() } = {}) {
   const uid = String(account?.uid || account?.accountId || "").trim()
   if (!uid || !Array.isArray(items)) return false
   try {
-    let stored = {}
-    try {
-      const value = JSON.parse(readFileSync(file, "utf8"))
-      if (value && typeof value === "object" && !Array.isArray(value)) stored = value
-    } catch {}
-    const previous = stored.accounts?.[uid] && typeof stored.accounts[uid] === "object" ? stored.accounts[uid] : {}
-    const bills = new Map(Array.isArray(previous.bills) ? previous.bills.map((item) => [item.id, item]) : [])
-    let oldest = previous.oldest === null ? Infinity : Number(previous.oldest) || Infinity
-    for (const item of items) {
-      const points = Number(item?.points)
-      const at = timeOf(item?.created_at)
-      if (!Number.isFinite(points) || !Number.isFinite(at) || at > now + 60_000 || at < now - KEEP_MS) continue
-      if (points >= 0 && item?.biz_type !== "daily_grant") continue
-      const id = idOf(item)
-      bills.set(id, { id, at: new Date(at).toISOString(), points, bizType: String(item?.biz_type || "").slice(0, 60) })
-      oldest = Math.min(oldest, at)
-    }
-    const rows = [...bills.values()].sort((left, right) => timeOf(right.at) - timeOf(left.at)).slice(0, MAX_BILLS)
-    const accounts = stored.accounts && typeof stored.accounts === "object" && !Array.isArray(stored.accounts) ? stored.accounts : {}
-    const next = {
-      version: 1,
-      updatedAt: new Date(now).toISOString(),
-      accounts: { ...accounts, [uid]: { uid, updatedAt: new Date(now).toISOString(), oldest: Number.isFinite(oldest) ? oldest : null, complete: complete === true || previous.complete === true, bills: rows } },
-    }
-    mkdirSync(dirname(file), { recursive: true })
-    const temporary = `${file}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(next))
-    renameSync(temporary, file)
+    await updateJsonFile(file, {}, (value) => {
+      const stored = value && typeof value === "object" && !Array.isArray(value) ? value : {}
+      const previous = stored.accounts?.[uid] && typeof stored.accounts[uid] === "object" ? stored.accounts[uid] : {}
+      const bills = new Map(Array.isArray(previous.bills) ? previous.bills.map((item) => [item.id, item]) : [])
+      let oldest = previous.oldest === null ? Infinity : Number(previous.oldest) || Infinity
+      for (const item of items) {
+        const points = Number(item?.points)
+        const at = timeOf(item?.created_at)
+        if (!Number.isFinite(points) || !Number.isFinite(at) || at > now + 60_000 || at < now - KEEP_MS) continue
+        if (points >= 0 && item?.biz_type !== "daily_grant") continue
+        const id = idOf(item)
+        bills.set(id, { id, at: new Date(at).toISOString(), points, bizType: String(item?.biz_type || "").slice(0, 60) })
+        oldest = Math.min(oldest, at)
+      }
+      const rows = [...bills.values()].sort((left, right) => timeOf(right.at) - timeOf(left.at)).slice(0, MAX_BILLS)
+      const accounts = stored.accounts && typeof stored.accounts === "object" && !Array.isArray(stored.accounts) ? stored.accounts : {}
+      return {
+        version: 1,
+        updatedAt: new Date(now).toISOString(),
+        accounts: { ...accounts, [uid]: { uid, updatedAt: new Date(now).toISOString(), oldest: Number.isFinite(oldest) ? oldest : null, complete: complete === true, bills: rows } },
+      }
+    })
     return true
   } catch {
     return false
@@ -80,9 +72,5 @@ function writeDailyStats(file, account, { items = [], complete = false, now = Da
 }
 
 export function recordDailyStats(file, account, capture = {}) {
-  const previous = writes.get(file) || Promise.resolve()
-  const pending = previous.catch(() => false).then(() => writeDailyStats(file, account, capture))
-  writes.set(file, pending)
-  const settled = pending.finally(() => { if (writes.get(file) === settled) writes.delete(file) })
-  return settled
+  return writeDailyStats(file, account, capture)
 }

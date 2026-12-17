@@ -114,7 +114,6 @@ export function readLocalDailyStats(file, { account = "", now = Date.now(), days
     if (selected && current !== selected) continue
     knownAccounts += 1
     coverage.push({ complete: value?.complete === true, oldest: Number(value?.oldest) || null })
-    if (!selected && value?.complete === true) complete = true
     if (Number.isFinite(Number(value?.oldest))) oldest = Math.min(oldest, Number(value.oldest))
     if (value?.complete === true && Number(value?.oldest) <= start) coverageAccounts += 1
     for (const item of Array.isArray(value?.bills) ? value.bills : []) {
@@ -125,6 +124,9 @@ export function readLocalDailyStats(file, { account = "", now = Date.now(), days
     }
   }
   if (selected) coversWindow = complete && oldest <= start
-  else if (knownAccounts) coversWindow = coverageAccounts === knownAccounts
+  else if (knownAccounts) {
+    coversWindow = coverageAccounts === knownAccounts
+    complete = coversWindow
+  }
   return { bills: rows, complete, coversWindow, coverage }
 }

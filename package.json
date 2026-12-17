@@ -1,6 +1,6 @@
 {
   "name": "kupa-raccoon-plugin",
-  "version": "0.2.29",
+  "version": "0.2.30",
   "description": "kupa小浣熊",
   "type": "module",
   "main": "./opencode.mjs",
@@ -13,6 +13,7 @@
     "claim-worker.mjs",
     "daily-stats.mjs",
     "host-failover.mjs",
+    "json-file.mjs",
     "onboarding.mjs",
     "points-credit.mjs",
     "points-dashboard.mjs",

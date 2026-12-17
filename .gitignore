@@ -5,6 +5,7 @@ node_modules/
 *.tgz
 .DS_Store
 .task-tmp/
+.task-tmp-*
 test-results/
 playwright-report/
 raccoon-onboarding.json

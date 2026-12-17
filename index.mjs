@@ -20,6 +20,7 @@ import { dailyBillSnapshot, readCheckinSummary, resolveAccountUid } from "./poin
 import { recordDailyStats } from "./daily-stats.mjs"
 import { startPointsPage, writePointsPanelSnapshot } from "./points-page.mjs"
 import { recordBalancePoint } from "./points-trend.mjs"
+import { flushJsonFileWrites, updateJsonFile } from "./json-file.mjs"
 import {
   componentPoolWindows,
   formatPoints,
@@ -1919,12 +1920,6 @@ const claimDiagnosticFile = () => join(dirname(topBalanceFile()), "raccoon-claim
 function recordClaimDiagnostic(event) {
   if (process.env.RACCOON_CLAIM_DIAGNOSTICS === "0") return
   try {
-    const file = claimDiagnosticFile()
-    let rows = []
-    try {
-      const stored = JSON.parse(readFileSync(file, "utf8"))
-      if (Array.isArray(stored)) rows = stored.slice(-199)
-    } catch {}
     const row = {
       at: new Date().toISOString(),
       stage: String(event?.stage || "unknown").replace(/[^a-z0-9-]/gi, "").slice(0, 60) || "unknown",
@@ -1946,11 +1941,11 @@ function recordClaimDiagnostic(event) {
         .replace(/[A-Za-z0-9_-]{32,}/g, "<redacted>")
         .slice(0, 240)
     }
-    rows.push(row)
-    mkdirSync(dirname(file), { recursive: true })
-    const temporary = `${file}.${process.pid}.tmp`
-    writeFileSync(temporary, JSON.stringify(rows, null, 2))
-    renameSync(temporary, file)
+    void updateJsonFile(claimDiagnosticFile(), [], (stored) => {
+      const rows = Array.isArray(stored) ? stored.slice(-199) : []
+      rows.push(row)
+      return rows
+    }).catch(() => {})
   } catch {}
 }
 
@@ -1980,15 +1975,14 @@ function setClaimWait(account, day) {
   if (!account) return
   claimWaiting.set(account, day)
   try {
-    const file = claimWaitFile()
-    const all = readClaimWaits()
-    if ((all[account] ?? "") === day) return
-    if (day) all[account] = day
-    else delete all[account]
-    mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(all))
-    renameSync(tmp, file)
+    void updateJsonFile(claimWaitFile(), {}, (stored) => {
+      const all = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {}
+      if ((all[account] ?? "") === day) return all
+      const next = { ...all }
+      if (day) next[account] = day
+      else delete next[account]
+      return next
+    }).catch(() => {})
   } catch {}
 }
 
@@ -2048,7 +2042,7 @@ async function runDailyClaim(a, runner, { forceSerial = false, manual = false, p
     }
   }
   const pending = (runner === claimDailyPoints || forceSerial ? serializeDailyClaim(run) : Promise.resolve().then(run))
-    .finally(() => claimInFlight.delete(key))
+    .finally(() => { if (claimInFlight.get(key) === pending) claimInFlight.delete(key) })
   claimInFlight.set(key, pending)
   return pending
 }
@@ -2604,6 +2598,11 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   const checkinFile = () => join(configDir(), "plugin-checkin.json")
   const settingsFile = () => join(configDir(), "settings.json")
   const dailyStatsFile = () => join(configDir(), "raccoon-daily-stats.json")
+  let pointsServer = null
+  let pointsStarting = null
+  let pointsClosed = false
+  let pointsClose = null
+  const pointsAbort = new AbortController()
   const overview = ({ account = "", now = Date.now() } = {}) => {
     const uid = resolveAccountUid(authFile(), account)
     return {
@@ -2616,10 +2615,16 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   if (magpie) {
     const port = Number(options?.port ?? process.env.RACCOON_POINTS_PAGE_PORT ?? 34783)
     const history = pointsHistory()
-    void startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview, onStatus: ({ state }) => {
+    pointsStarting = startPointsPage({ port, file: history, hostFile: hostPointsHistory(), overview, signal: pointsAbort.signal, onStatus: ({ state }) => {
       if (state === "waiting") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "warn", message: "积分趋势页面正在等待旧宿主释放端口，释放后会自动恢复" } })
       if (state === "ready") void client.app?.log?.({ body: { service: PROVIDER_ID, level: "info", message: "积分趋势页面已恢复" } })
-    } }).then((server) => {
+    } })
+    void pointsStarting.then((server) => {
+      if (pointsClosed) {
+        void server.close()
+        return
+      }
+      pointsServer = server
       server.on("error", (error) => {
         void client.app?.log?.({ body: { service: PROVIDER_ID, level: "error", message: `积分趋势服务错误：${error?.message || error}` } })
       })
@@ -2649,7 +2654,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
         usageFailures.delete(key)
         if (magpie && !result.stale) {
           const amount = Number.parseFloat(String(result.balance ?? "").replace(/,/g, ""))
-          if (Number.isFinite(amount)) recordBalancePoint(pointsHistory(), usageAccount(a), amount)
+          if (Number.isFinite(amount)) await recordBalancePoint(pointsHistory(), usageAccount(a), amount)
           if (capture.items) await recordDailyStats(dailyStatsFile(), a, capture)
           writePointsPanelSnapshot(pointsHistory(), undefined, hostPointsHistory(), overview)
         }
@@ -2665,6 +2670,16 @@ export const RaccoonAuthPlugin = async ({ client, magpie, claimRunner } = {}, op
   }
 
   return {
+    async close() {
+      pointsClose ??= (async () => {
+        pointsClosed = true
+        pointsAbort.abort()
+        if (pointsStarting) await pointsStarting.then((server) => server.close(), () => {})
+        else await pointsServer?.close()
+        await flushJsonFileWrites()
+      })()
+      await pointsClose
+    },
     // the conversation a request belongs to, for the loader's fetch to name
     // its session and turn with
     "chat.headers": async (input, output) => {
@@ -3065,4 +3080,5 @@ export const _internal = {
   accountProxy,
   proxyFetch,
   resetProxyAgents,
+  flushStateWrites: flushJsonFileWrites,
 }

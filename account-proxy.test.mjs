@@ -192,6 +192,44 @@ withProxyAgent("SOCKS5 API requests share the account's authenticated loopback r
   }
 })
 
+withProxyAgent("API redirects replay a request body and caller cancellation aborts the socket", async () => {
+  let targetPort = 0
+  const target = createServer(async (request, response) => {
+    if (request.url === "/redirect") {
+      response.writeHead(307, { location: `http://127.0.0.1:${targetPort}/settled` })
+      response.end()
+      return
+    }
+    if (request.url === "/cancel") {
+      request.once("aborted", () => response.destroy())
+      request.once("close", () => response.destroy())
+      return
+    }
+    let body = ""
+    for await (const chunk of request) body += chunk
+    response.end(JSON.stringify({ path: request.url, body }))
+  })
+  targetPort = await listen(target)
+  const observed = {}
+  const socks = authenticatedSocksServer(observed)
+  const socksPort = await listen(socks.server)
+  const proxy = accountProxy({ uid: "redirect-account" }, proxyConfig({ mode: "socks5", host: "127.0.0.1", port: socksPort }))
+  try {
+    const response = await proxyFetch(`http://127.0.0.1:${targetPort}/redirect`, {
+      method: "POST",
+      headers: { "content-type": "text/plain" },
+      body: "decimal-payload",
+    }, proxy)
+    expect(await response.json()).toEqual({ path: `http://127.0.0.1:${targetPort}/settled`, body: "decimal-payload" })
+    const controller = new AbortController()
+    controller.abort()
+    const request = proxyFetch(`http://127.0.0.1:${targetPort}/cancel`, { signal: controller.signal }, proxy)
+    await expect(request).rejects.toThrow()
+  } finally {
+    for (const socket of socks.sockets) socket.destroy()
+  }
+})
+
 withProxyAgent("the browser relay authenticates SOCKS5 HTTP and CONNECT traffic without a direct fallback", async () => {
   const target = createServer((request, response) => {
     response.writeHead(200, { "content-type": "application/json" })
